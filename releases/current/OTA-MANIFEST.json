@@ -1,0 +1,105 @@
+{
+  "release": "2026.12.11.1",
+  "files": [
+    {
+      "name": "buttons.py",
+      "size": 3071,
+      "sha256": "47f038ab5f4cc369475dbb559d081b05386e27d8a143c68901e717e3546bc84b"
+    },
+    {
+      "name": "core.py",
+      "size": 27174,
+      "sha256": "656715a344e00eaeabb91630802f12bf1489e05290d2ffd4f512b506025c6d7f"
+    },
+    {
+      "name": "firmware_meta.py",
+      "size": 434,
+      "sha256": "ea3e5951c1fa353abbdaf9e7557862f3123761e36f8c69f105263154ed91f563"
+    },
+    {
+      "name": "github_update.py",
+      "size": 12200,
+      "sha256": "83babbd35b03adf3be80a26805cff6e1907c313ef33448a0a757591369157102"
+    },
+    {
+      "name": "index.html",
+      "size": 19590,
+      "sha256": "7034a344d30600b3422469319919517750020fc3805f8b0e5403616927f678f8"
+    },
+    {
+      "name": "lcd.py",
+      "size": 3271,
+      "sha256": "4f0099c8ec9795e622c22a5c89708e0e37facbfc5c730f4fcd6944d15805e437"
+    },
+    {
+      "name": "main.py",
+      "size": 13787,
+      "sha256": "84b806c5c0f74fd28a6f15d413503f3197945ef890f5fb17d4503a944ea28c9b"
+    },
+    {
+      "name": "menu.py",
+      "size": 6445,
+      "sha256": "b24e91ca87e9e6dcbc7f1376efd85ea391c1a68084b0e326c4de8f259e1d107b"
+    },
+    {
+      "name": "netfetch.py",
+      "size": 14725,
+      "sha256": "502016fbd200e3fb68d32f9fc2cbf90d7a19c707356af626e626545dabe60c87"
+    },
+    {
+      "name": "panel.py",
+      "size": 12267,
+      "sha256": "b509d72a19400b74f6b08f9d9b8ff308403173e594380e54394437126e225ee7"
+    },
+    {
+      "name": "pins.py",
+      "size": 740,
+      "sha256": "7a07d280da835b19e30823bb116c82b4bc0d877d0c8c6c372ce7b19be9a7e255"
+    },
+    {
+      "name": "portal.py",
+      "size": 1565,
+      "sha256": "ed054f328d5eedea5f4423b2ad42f49b785160d853045a6b7ed4255e7bb86707"
+    },
+    {
+      "name": "release_key.py",
+      "size": 626,
+      "sha256": "ee612bdfa2dcd57fd8a933b717d23c3162fa72e9b0a8a626f8ad1211c8260af7"
+    },
+    {
+      "name": "release_verify.py",
+      "size": 4374,
+      "sha256": "1405347ec0faf3c15310bf33c126f45bfda808913601ce67e2b0dc5963abc06d"
+    },
+    {
+      "name": "remote.py",
+      "size": 13443,
+      "sha256": "b620b7e682c12648368f2a0737ec244aab11e49286dc39695301d2410c30964f"
+    },
+    {
+      "name": "settings.py",
+      "size": 3979,
+      "sha256": "f211ed1f92edcc23f142d7dcd88d5d8f10b0f4a8041727c119292d5b731d46c5"
+    },
+    {
+      "name": "tls_roots.py",
+      "size": 7583,
+      "sha256": "363785555e0a85ee931b7e1ab812078d93c5c69d10e9d689746c716724b365b4"
+    },
+    {
+      "name": "web.py",
+      "size": 8474,
+      "sha256": "3005b05bee43a9a05a8a0b1d99673f282fc154a1fb26221e7c7b1b0579e78ab9"
+    },
+    {
+      "name": "web_schema.py",
+      "size": 1502,
+      "sha256": "788d357dfd24d55e4fe7fd57a7941daa4cbd12105f5e4426a8b0852d775a1285"
+    },
+    {
+      "name": "wifi.py",
+      "size": 11037,
+      "sha256": "e8bbb731c1a62759891f82786ba93235031259df5628d4416cdc4ae272ce848b"
+    }
+  ]
+}

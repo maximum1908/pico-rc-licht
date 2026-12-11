@@ -1,0 +1,3138 @@
+"""Pure button logic: active-high booleans mean physically pressed."""
+from core import ticks_diff
+
+
+class Buttons:
+    def __init__(self):
+        self.raw = (False,) * 4
+        self.stable = self.raw
+        self.changed = 0
+        self.single = None
+        self.since = 0
+        self.repeat_at = 0
+        self.fired = False
+        self.chord_at = None
+        self.latched = False
+        self.ready = False  # Require release of keys held during boot.
+
+    def step(self, pressed, now):
+        pressed = tuple(pressed)
+        if pressed != self.raw:
+            self.raw, self.changed = pressed, now
+        if ticks_diff(now, self.changed) < 35:
+            return None
+        self.stable = pressed
+        if not self.ready:
+            if not any(pressed):
+                self.ready = True
+            return None
+        if self.latched:
+            if not any(pressed):
+                self.latched = False
+            return None
+        if pressed == (False, True, False, True):
+            self.single = None
+            if self.chord_at is None:
+                self.chord_at = now
+            if ticks_diff(now, self.chord_at) >= 1200:
+                self.latched = True
+                self.chord_at = None
+                return ('save', 0)
+            return None
+        if self.chord_at is not None:
+            self.chord_at = None
+            self.latched = any(pressed)  # Release both after an aborted chord.
+            return None
+        if sum(pressed) != 1:
+            key = self.single
+            tap = not any(pressed) and key is not None and not self.fired
+            self.single = None
+            if tap:
+                return (key // 2,
+                        (1, -1, 1, -1)[key])
+            return None
+        key = pressed.index(True)
+        if key != self.single:
+            self.single, self.since, self.repeat_at = key, now, now
+            self.fired = False
+            return None
+        age = ticks_diff(now, self.since)
+        if (not self.fired and age >= 150) or (age >= 600 and ticks_diff(now, self.repeat_at) >= 120):
+            self.fired, self.repeat_at = True, now
+            return (key // 2,
+                    (1, -1, 1, -1)[key])
+        return None
+
+
+def brightness_step(value, direction):
+    """Next 5% level, also when the web UI previously chose e.g. 37%."""
+    return max(0, min(100, (value // 5 + 1) * 5 if direction > 0
+                      else ((value - 1) // 5) * 5))
+
+
+class AutoSave:
+    def __init__(self):
+        self.pending = {}
+        self.at = None
+
+    def changed(self, key, value, now):
+        self.pending[key] = value
+        self.at = now
+
+    def step(self, now, pressed, config, save):
+        if self.at is None or pressed or ticks_diff(now, self.at) < 600:
+            return
+        # Do not overwrite a newer web change to the same setting.
+        data = {k: v for k, v in self.pending.items() if config[k] == v}
+        self.pending = {}
+        self.at = None
+        if data:
+            save(data)  # One attempt; errors remain visible, B+Y retries.
+"""Hardware-independent CRSF decoder and lighting state machine."""
+try:
+    from time import ticks_diff
+except ImportError:
+    def ticks_diff(a, b):
+        return ((a - b + (1 << 29)) % (1 << 30)) - (1 << 29)
+
+
+def crc8(data):
+    crc = 0
+    for value in data:
+        crc ^= value
+        for _ in range(8):
+            crc = ((crc << 1) ^ (0xD5 if crc & 128 else 0)) & 255
+    return crc
+
+
+class Parser:
+    def __init__(self):
+        self.buf = bytearray()
+        self.last = None
+        self.bytes_received = self.crc_errors = self.rc_frames = self.lq_frames = 0
+
+    def feed(self, data, now):
+        self.bytes_received += len(data)
+        if self.last is not None and ticks_diff(now, self.last) > 50:
+            self.buf = bytearray()
+        self.last = now
+        self.buf.extend(data)
+        frames = []
+        while len(self.buf) >= 2:
+            if self.buf[0] not in (0xC8, 0x00) or not 2 <= self.buf[1] <= 62:
+                self.buf = self.buf[1:]
+                continue
+            size = self.buf[1] + 2
+            if len(self.buf) < size:
+                break
+            frame = self.buf[:size]
+            if crc8(frame[2:-1]) != frame[-1]:
+                self.crc_errors += 1
+                self.buf = self.buf[1:]
+                continue
+            self.buf = self.buf[size:]
+            kind, payload = frame[2], frame[3:-1]
+            if kind == 0x14 and len(payload) == 10 and payload[2] <= 100:
+                self.lq_frames += 1
+                frames.append(('lq', payload[2]))
+            elif kind == 0x16 and len(payload) == 22:
+                self.rc_frames += 1
+                acc = bits = 0
+                channels = []
+                for value in payload:
+                    acc |= value << bits
+                    bits += 8
+                    while bits >= 11:
+                        channels.append(acc & 2047)
+                        acc >>= 11
+                        bits -= 11
+                frames.append(('rc', channels))
+        return frames
+
+
+def switch(raw):
+    if 100 <= raw <= 400:
+        return 0
+    if 800 <= raw <= 1200:
+        return 1
+    if 1600 <= raw <= 1900:
+        return 2
+    return None
+
+
+def percent(raw, center=992):
+    span = (1811 - center) if raw >= center else (center - 172)
+    return max(-100, min(100, (raw - center) * 100 / span))
+
+
+class PoliceGesture:
+    """Three debounced 0->2 moves within 3 s; passing position 1 is allowed."""
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.candidate = self.stable = self.endpoint = self.started = None
+        self.since = self.count = 0
+
+    def feed(self, position, now):
+        if position is None:
+            self.reset()
+            return False
+        if self.started is not None and ticks_diff(now, self.started) > 3000:
+            self.count, self.started = 0, None
+        if position != self.candidate:
+            self.candidate, self.since = position, now
+        if position == 1 and ticks_diff(now, self.since) > 700:
+            self.endpoint, self.started, self.count = None, None, 0
+        if ticks_diff(now, self.since) < 60 or position == self.stable:
+            return False
+        self.stable = position
+        if position == 1:
+            return False
+        previous, self.endpoint = self.endpoint, position
+        if position == 2 and previous == 0:
+            if not self.count:
+                self.started = now
+            self.count += 1
+            if self.count == 3:
+                self.count, self.started = 0, None
+                return True
+        return False
+
+
+def front_pixels(left, middle, right, reversed_band=False):
+    """Three independent segments -> one data stream, viewed from the vehicle.
+
+    Side segments start at their inner end. By default DIN is on the vehicle's
+    left outside edge: indices 0..5 left, 6..30 middle, 31..36 right.
+    """
+    pixels = list(reversed(left)) + middle + right
+    return list(reversed(pixels)) if reversed_band else pixels
+
+
+def kitt_pixels(position, level, white, daylight=False):
+    """Original soft single peak; two clear red neighbours with daylight.
+
+    Without daylight the old, much dimmer three-pixel edges return. With
+    daylight only two LEDs replace white, keeping the scanner easy to see
+    without turning the centre strip into a broad red bar.
+    """
+    pixels = [(white, white, white)] * 25
+    if level:
+        if daylight:
+            neighbour = position + 1 if position < 24 else position - 1
+            pixels[position] = pixels[neighbour] = (level, 0, 0)
+        else:
+            for index in range(25):
+                distance = abs(index - position)
+                if distance <= 3:
+                    strength = (255, 140, 60, 20)[distance]
+                    pixels[index] = (level * strength // 255, 0, 0)
+    return pixels
+
+
+BLACK = (0, 0, 0)
+AMBER = (255, 160, 0)  # Brighter amber: full red, twice the former green.
+
+
+def indicator_color(c):
+    level = c['indicator_level']
+    return (level, (40 + 2 * c['indicator_tone']) * level // 255, 0)
+
+
+# Lower rear: DIN left; 0..5 vertical left, 6..34 horizontal, 35..40 right.
+# Its odd centre (20) starts either direction; each outer six is one step.
+LOWER_GROUPS = (
+    tuple((i,) for i in range(20, 5, -1)) + (tuple(range(6)),),
+    tuple((i,) for i in range(20, 35)) + (tuple(range(35, 41)),),
+)
+# Upper: eight indicators at either end, nine brake-only LEDs in the middle.
+# Preserve the previously corrected sweep order and independent direction settings.
+UPPER_GROUPS = (tuple((i,) for i in range(8)),
+                tuple((i,) for i in range(24, 16, -1)))
+
+
+def paint_indicator(pixels, groups, step, reverse=False, clear=True, color=AMBER):
+    """Paint whole groups together; retain red underneath when braking.
+
+    Shared steps 0..15 make all bands start and finish their sweep together.
+    None is the pause. With clear=False the brake background survives both
+    the unfilled part of the sweep and its pause. Other pixels stay untouched.
+    """
+    if clear:
+        for group in groups:
+            for index in group:
+                pixels[index] = BLACK
+    if step is None:
+        return
+    count = 1 + (len(groups) - 1) * step // 15
+    for offset in range(count):
+        group = groups[len(groups) - 1 - offset if reverse else offset]
+        for index in group:
+            pixels[index] = color
+
+
+def startup_pixels(elapsed, reversed_front):
+    """RGB part of the normalized 0..2499 welcome timeline."""
+    result = []
+    for count in (37, 41, 25):
+        if elapsed < 1800:
+            # Sweep across the complete band, then back; include both ends.
+            progress = elapsed if elapsed <= 900 else 1800 - elapsed
+            position = progress * (count - 1) // 900
+            pixels = []
+            for index in range(count):
+                distance = abs(index - position)
+                strength = (220, 160, 95, 40, 12)[distance] if distance <= 4 else 0
+                pixels.append((strength * 4 // 5, strength, 0))
+        else:
+            # A soft whole-car yellow pulse, ending in a fade to black.
+            progress = elapsed - 1800
+            level = progress * 160 // 250 if progress < 250 else max(0, (700 - progress) * 160 // 450)
+            pixels = [(level * 4 // 5, level, 0)] * count
+        result.append(pixels)
+    if reversed_front:
+        result[0].reverse()
+    return result
+
+
+def startup_pwm(elapsed, config):
+    """Front, roof, then a shared finale; absolute 25% ceiling and user caps."""
+    def pulse(t, length, rise, hold):
+        if t < 0 or t >= length:
+            return 0
+        if t < rise:
+            return t * 65535 // rise
+        if t < hold:
+            return 65535
+        return (length - t) * 65535 // (length - hold)
+    if elapsed < 1800:
+        front = pulse(elapsed, 900, 250, 550)
+        roof = pulse(elapsed - 900, 900, 250, 550)
+    else:
+        front = roof = pulse(elapsed - 1800, 700, 250, 250)
+    return (roof * min(25, config['roof_max']) // 100,
+            front * min(25, config['front_max']) // 100)
+
+
+POLICE_CYCLES = 8
+# Five coherent modules per strip: outer / inner / centre / inner / outer.
+# The lower six-LED vertical ends are always treated as complete modules.
+POLICE_MODULES = ((6, 9, 7, 9, 6), (6, 10, 9, 10, 6), (4, 4, 9, 4, 4))
+
+
+def police_burst(phase, triple=False):
+    """Pulse widths in a normalised 500-unit half-cycle; no blocking delays."""
+    return (0 <= phase < 65 or 115 <= phase < 180
+            or (triple and 230 <= phase < 295))
+
+
+def police_pixels(elapsed, config, daylight=False, white=0):
+    """Original model-car choreography inspired by real modular warning bars."""
+    period = config['police_period']
+    phase = (elapsed % period) * 1000 // period
+    cycle = elapsed // period % POLICE_CYCLES
+    usa = config['police_pattern'] == 0
+    result = []
+    for band, modules in enumerate(POLICE_MODULES):
+        pixels = []
+        for module, length in enumerate(modules):
+            zone = 0 if module in (0, 4) else 1 if module in (1, 3) else 2
+            for led in range(length):
+                # The centre module also participates; the odd centre changes
+                # with the active half-cycle rather than being permanently dark.
+                side = (0 if module < 2 else 1 if module > 2 else
+                        0 if led < length // 2 else 1 if led > length // 2 else phase // 500)
+                level = 0
+                if usa:
+                    if cycle < 4:
+                        # Front/lower rear answer upper rear diagonally. Inner
+                        # modules follow the corner heads by 80/160 units.
+                        local = (phase - side * 500 - (500 if band == 2 else 0)
+                                 - zone * 80) % 1000
+                        level = 255 if police_burst(local, True) else 0
+                    elif cycle < 6:
+                        # Broad outer, then inner modules; no pixel checkerboard.
+                        local = (phase - zone * 250 - (250 if band == 2 else 0)) % 500
+                        level = 255 if police_burst(local) else 0
+                    else:
+                        # Slower half-bar changes with a short trailing fade.
+                        local = (phase - side * 500 - (500 if band == 2 else 0)) % 1000
+                        level = (255 if local < 240 else
+                                 max(0, (360 - local) * 255 // 120) if local < 360 else 0)
+                    color = (level, 0, 0) if side == 0 else (0, 0, level)
+                    # White accents are ONLY three RGB pixels in the front
+                    # centre, twice in every fourth cycle; never either PWM.
+                    if (band == 0 and module == 2 and abs(led - length // 2) <= 1
+                            and cycle in (3, 7) and 400 <= phase % 500 < 465):
+                        color = (180, 180, 180)
+                else:
+                    # A steady double-flash rhythm. Upper rear leads; front
+                    # and the lower bar's corners/inner modules answer in turn.
+                    offset = (100, 250, 0)[band]
+                    if cycle < 6:
+                        offset += zone * 100
+                    local = (phase - side * 500 - offset) % 1000
+                    level = 255 if police_burst(local) else 0
+                    color = (0, 0, level)
+                if color == BLACK and daylight:
+                    if band == 0 and module == 2:
+                        color = (min(white, 28),) * 3
+                    elif band == 1 and zone == 0:
+                        color = (min(config['rear_tail_level'], 24), 0, 0)
+                pixels.append(color)
+        result.append(pixels)
+    if config['front_reversed']:
+        result[0].reverse()
+    return result
+
+
+class LightDemo:
+    """Authenticated, finite light-only demonstration; never simulates RC input."""
+    def __init__(self):
+        self.stop()
+
+    def stop(self):
+        self.started = None
+        self.stage = ''
+        self.elapsed = 0
+
+    @property
+    def active(self):
+        return self.started is not None
+
+    def start(self, now, config):
+        self.started = now
+        self.config = dict(config)
+        self.stage = 'bereit'
+        self.elapsed = 0
+        welcome = config['startup_duration_ms']
+        police = POLICE_CYCLES * config['police_period'] * 2
+        # Five seconds to look at the car; two complete police cycles each.
+        self.parts = (('bereit', 5000), ('begruessung', welcome), ('pause', 1000),
+                      ('usa', police), ('pause', 1000), ('austria', police))
+
+    def step(self, now, allowed):
+        if not self.active:
+            return
+        if not allowed:
+            self.stop()
+            return
+        elapsed = ticks_diff(now, self.started)
+        for stage, duration in self.parts:
+            if elapsed < duration:
+                self.stage, self.elapsed = stage, elapsed
+                return
+            elapsed -= duration
+        self.stop()
+
+    def pwm(self, config=None):
+        if self.active and self.stage == 'begruessung':
+            return startup_pwm(self.elapsed * 2500 // self.config['startup_duration_ms'],
+                               self.config if config is None else config)
+        return (0, 0)
+
+    def lights(self):
+        if self.active and self.stage == 'begruessung':
+            return startup_pixels(self.elapsed * 2500 // self.config['startup_duration_ms'],
+                                  self.config['front_reversed'])
+        if self.active and self.stage in ('usa', 'austria'):
+            self.config['police_pattern'] = 0 if self.stage == 'usa' else 1
+            return police_pixels(self.elapsed, self.config, True, self.config['white_level'])
+        return [[BLACK] * 37, [BLACK] * 41, [BLACK] * 25]
+
+
+class Controller:
+    RC_TIMEOUT = 250
+    LQ_TIMEOUT = 1500
+    ROOF_LOW_PERCENT = 30
+    STARTUP_TIMELINE_MS = 2500
+
+    def __init__(self):
+        self.channels = [992] * 16
+        self.rc_at = self.lq_at = None
+        self.rc_sequence = 0
+        self.lq = 0
+        self.ever_valid = False
+        self.startup_done = False
+        self.startup_at = None
+        self.police_gesture = PoliceGesture()
+        self.reset()
+        self.side = 0
+        self.phase_at = 0
+        self.braking = False
+        self.kitt_at = None
+        self.kitt_phase = 0
+
+    def reset(self):
+        self.police_gesture.reset()
+        self.police_active = False
+        self.police_at = None
+        self.police_phase = 0
+        self.armed = [False, False]
+        self.startup_at = None
+        self.gas_at = None
+        self.kitt_neutral_at = None
+        self.kitt_neutral_ms = 0
+        self.kitt_ready = False
+        self.effects_sequence = self.rc_sequence
+        self.emergency_active = False
+        self.emergency_release_at = None
+        self.hazard_reason = 'failsafe' if self.ever_valid else ''
+
+    def disconnect(self):
+        """Flush a broken link without forgetting the once-per-boot history."""
+        self.reset()
+        self.rc_at = self.lq_at = None
+        self.lq = 0
+        self.braking = False
+        self.kitt_at = None
+        self.kitt_phase = 0
+
+    def healthy(self, now):
+        return (self.rc_at is not None and self.lq_at is not None
+                and ticks_diff(now, self.rc_at) < self.RC_TIMEOUT
+                and ticks_diff(now, self.lq_at) < self.LQ_TIMEOUT and self.lq > 0)
+
+    def check(self, now):
+        if not self.healthy(now):
+            self.reset()
+
+    def receive(self, kind, value, now, config=None):
+        self.check(now)  # Evaluate old timestamps before accepting new data.
+        if kind == 'lq':
+            self.lq, self.lq_at = value, now
+            if not value:
+                self.reset()
+                self.rc_at = None
+        else:
+            self.channels, self.rc_at = value, now
+            self.rc_sequence = (self.rc_sequence + 1) % (1 << 30)
+        if self.healthy(now):
+            self.ever_valid = True
+            # Status only: valid switch positions take effect immediately.
+            # No OFF acknowledgement is required after boot or reconnect.
+            self.armed = [switch(self.channels[ch]) is not None for ch in (8, 6)]
+            if kind == 'rc':
+                position = switch(self.channels[6])
+                if position is None:
+                    self.police_active = False
+                if self.police_gesture.feed(position, now):
+                    self.police_active = not self.police_active
+                    self.police_at, self.police_phase = now, 0
+                    self.startup_done, self.startup_at = True, None
+        # Evaluate each received RC frame, even when several arrive in a batch.
+        if config is not None:
+            self.update_effects(now, config)
+
+    def update_effects(self, now, c):
+        self.check(now)
+        valid = self.healthy(now)
+        throttle = percent(self.channels[0], c['brake_center'])
+        brake = throttle * c['brake_direction']
+        if not valid:
+            self.braking = False
+        else:
+            self.ever_valid = True
+            threshold = c['brake_threshold'] - (c['brake_hysteresis'] if self.braking else 0)
+            self.braking = brake > threshold
+            if self.effects_sequence != self.rc_sequence:
+                self.effects_sequence = self.rc_sequence
+                if -brake >= c['emergency_gas_threshold']:
+                    self.gas_at = self.rc_at
+                if self.gas_at is not None:
+                    age = ticks_diff(self.rc_at, self.gas_at)
+                    if age > c['emergency_window_ms']:
+                        self.gas_at = None
+                    elif self.braking and brake >= c['emergency_brake_threshold']:
+                        self.emergency_active = True
+                        self.emergency_release_at = None
+                        self.gas_at = None
+            if self.emergency_active:
+                if self.braking:
+                    self.emergency_release_at = None
+                elif self.emergency_release_at is None:
+                    self.emergency_release_at = now
+                if (self.emergency_release_at is not None and
+                        ticks_diff(now, self.emergency_release_at) >= c['hazard_after_ms']):
+                    self.emergency_active = False
+                    self.emergency_release_at = None
+        # Run for every received RC frame, not just rendered LED frames, so
+        # even a brief gas/brake pulse in a UART batch restarts the wait.
+        if not valid or abs(throttle) > c['kitt_deadband'] or self.braking:
+            self.kitt_neutral_at = None
+            self.kitt_neutral_ms = 0
+            self.kitt_ready = False
+        else:
+            if self.kitt_neutral_at is not None:
+                # Accumulate across tick wraps; cap above the largest setting.
+                self.kitt_neutral_ms = min(60000, self.kitt_neutral_ms +
+                                           max(0, ticks_diff(now, self.kitt_neutral_at)))
+            self.kitt_neutral_at = now
+            # Re-evaluate live edits against the time already spent neutral.
+            self.kitt_ready = self.kitt_neutral_ms >= c['kitt_wait_ms']
+        self.hazard_reason = ('failsafe' if self.ever_valid and not valid else
+                              'emergency_brake' if self.emergency_active else '')
+        steer = percent(self.channels[1]) * (-1 if c['steer_reverse'] else 1)
+        side = (-1 if steer < -c['steer_threshold'] else
+                1 if steer > c['steer_threshold'] else 0) if valid else 0
+        return valid, throttle, side
+
+    def startup_phase(self, now, c, valid, throttle, side):
+        # At first valid reception only. If already driving/turning, skip the
+        # show; do not surprise the driver later when they come to a stop.
+        calm = (valid and abs(throttle) <= c['kitt_deadband'] and not self.braking
+                and not side and not self.hazard_reason)
+        if not c['startup_show']:
+            self.startup_done = True
+            self.startup_at = None
+        if valid and not self.startup_done:
+            self.startup_done = True
+            if calm:
+                self.startup_at = now
+        if self.startup_at is None:
+            return None
+        elapsed = ticks_diff(now, self.startup_at)
+        if not calm or elapsed >= c['startup_duration_ms']:
+            self.startup_at = None
+            return None
+        return elapsed * self.STARTUP_TIMELINE_MS // c['startup_duration_ms']
+
+    def pwm(self, now, config):
+        valid, throttle, side = self.update_effects(now, config)
+        startup = self.startup_phase(now, config, valid, throttle, side)
+        if not valid:
+            # Only a lost established link activates the way-home light.
+            # Before the first valid reception, including binding, stay dark.
+            return (65535 * config['roof_max'] * self.ROOF_LOW_PERCENT // 10000
+                    if self.ever_valid else 0, 0)
+        if startup is not None:
+            return startup_pwm(startup, config)
+        roof_pos = switch(self.channels[8])
+        roof_percent = (0, self.ROOF_LOW_PERCENT, 100)[roof_pos] if roof_pos is not None else 0
+        front_percent = 100 if switch(self.channels[6]) == 2 else 0
+        return (65535 * config['roof_max'] * roof_percent // 10000,
+                65535 * config['front_max'] * front_percent // 10000)
+
+    def switch_status(self, now, config):
+        duties = self.pwm(now, config)
+        valid = self.healthy(now)
+        result = {}
+        for i, (name, ch) in enumerate((('roof', 8), ('front', 6))):
+            position = switch(self.channels[ch]) if valid else None
+            result[name] = {
+                'channel': ch + 1,
+                'position': (('off', 'low' if name == 'roof' else 'daylight', 'on')[position]
+                             if position is not None else ('invalid' if valid else 'no_signal')),
+                'position_index': position,
+                'armed': valid and position is not None,
+                'fallback': self.ever_valid and not valid,
+                'raw': self.channels[ch] if valid else None,
+                'pwm_percent': round(duties[i] * 100 / 65535, 1),
+            }
+        return result
+
+    def lights(self, now, c):
+        valid, throttle, turn_side = self.update_effects(now, c)
+        startup = self.startup_phase(now, c, valid, throttle, turn_side)
+        if startup is not None:
+            self.kitt_at = None
+            self.kitt_phase = 0
+            return startup_pixels(startup, c['front_reversed'])
+        # Keep white daylight during link loss; outer indicators still sweep.
+        mode = switch(self.channels[6]) if valid else None
+        fallback = self.ever_valid and not valid
+        daylight = fallback or (valid and mode in (1, 2))
+        # Stale throttle must never boost the fallback brightness.
+        gas = valid and c['daylight_boost'] and throttle * c['brake_direction'] < -c['kitt_deadband']
+        white = (255 if gas else c['white_level']) if daylight else 0
+        neutral = (valid and abs(throttle) <= c['kitt_deadband']
+                   and not self.braking and not self.hazard_reason)
+        scanner = (neutral and self.kitt_ready and mode is not None
+                   and (mode != 0 or c['kitt_in_off']))
+        # Integrating elapsed time avoids a jump when MicroPython ticks wrap.
+        if scanner and self.kitt_at is not None:
+            self.kitt_phase += max(0, ticks_diff(now, self.kitt_at))
+        self.kitt_at = now if scanner else None
+        if not scanner:
+            self.kitt_phase = 0
+        self.kitt_phase %= c['kitt_period']
+        slot = self.kitt_phase * 48 // c['kitt_period']
+        position = slot if slot <= 24 else 48 - slot
+        middle = kitt_pixels(position, c['kitt_level'] if scanner else 0, white, daylight)
+        side = 2 if self.hazard_reason else turn_side
+        if side != self.side:
+            self.side, self.phase_at = side, now
+        phase = ticks_diff(now, self.phase_at) % c['blink_period']
+        active = c['blink_period'] * 3 // 4
+        # Sweep in the first 60%, hold the completed pattern until 75%, then
+        # pause. The final six-LED group stays visible, even at fast settings.
+        sweep = c['blink_period'] * 3 // 5
+        step = min(15, phase * 16 // sweep) if phase < active else None
+        front = [[(white,) * 3] * 6 for _ in range(2)]
+        tail = (c['rear_tail_level'], 0, 0) if daylight else BLACK
+        lower = [tail] * 6 + [BLACK] * 29 + [tail] * 6
+        upper = [BLACK] * 25
+        amber = indicator_color(c)
+        if self.braking:
+            brake_pct = max(0, throttle * c['brake_direction'])
+            level = int(c['brake_level'] * min(brake_pct / c['brake_full_pct'], 1))
+            red = (level, 0, 0)
+            # The existing tail light must not dim when light braking starts.
+            outer = (max(tail[0], level), 0, 0)
+            lower = [outer] * 6 + [red] * 29 + [outer] * 6
+            upper = [BLACK] * 8 + [red] * 9 + [BLACK] * 8
+        for index in ((0, 1) if side == 2 else (0,) if side == -1 else (1,) if side == 1 else ()):
+            paint_indicator(front[index], tuple((i,) for i in range(6)), step,
+                            c['reverse_' + str(index)], color=amber)
+            reverse = c['reverse_' + str(index + 2)]
+            # Shared lower centre is cleared just once for simultaneous hazards.
+            if side == 2 and not self.braking and index == 0:
+                lower = [BLACK] * 41
+            paint_indicator(lower, LOWER_GROUPS[index], step, reverse,
+                            clear=not self.braking and side != 2, color=amber)
+            paint_indicator(upper, UPPER_GROUPS[index], step,
+                            c['upper_reverse_' + str(index)], color=amber)
+        normal = [front_pixels(front[0], middle, front[1], c['front_reversed']), lower, upper]
+        if not self.police_active or not valid or self.hazard_reason:
+            self.police_at = now
+            return normal
+        if self.police_at is not None:
+            self.police_phase += max(0, ticks_diff(now, self.police_at))
+        self.police_at = now
+        self.police_phase %= c['police_period'] * POLICE_CYCLES
+        effect = police_pixels(self.police_phase, c, daylight, white)
+        # Brake and ordinary turn indications keep their existing behaviour.
+        if self.braking:
+            effect[1] = lower[:]
+            effect[2][8:17] = upper[8:17]
+        for index in ((0,) if turn_side == -1 else (1,) if turn_side == 1 else ()):
+            physical_left = (index == 0) != bool(c['front_reversed'])
+            segment = slice(0, 6) if physical_left else slice(31, 37)
+            effect[0][segment] = normal[0][segment]
+            for group in LOWER_GROUPS[index]:
+                for led in group:
+                    effect[1][led] = lower[led]
+            for group in UPPER_GROUPS[index]:
+                for led in group:
+                    effect[2][led] = upper[led]
+        return effect
+"""Release identity, generated and signed with every application bundle."""
+VERSION = '2026.12.11.1'
+BUILD = 2026121101
+TARGET = 'pico2w-rc-lcd13-gp0-4-1-pwm22-28-rx27-v1'
+MIN_RUNTIME = (1, 24, 0)
+REPOSITORY = 'maximum1908/pico-rc-licht'
+
+
+def hardware():
+    import os
+    import sys
+    return {'machine': os.uname().machine, 'platform': sys.platform,
+            'runtime': tuple(sys.implementation.version[:3]), 'target': TARGET}
+"""Signed public GitHub Releases, staged install and existing boot rollback."""
+import os
+import json
+import hashlib
+import binascii
+import gc
+import update_boot as recovery
+from core import ticks_diff
+from firmware_meta import VERSION, BUILD, REPOSITORY, hardware
+from release_key import PUBLIC_KEY
+from release_verify import verify_envelope
+from netfetch import HTTPSDownload, NetworkClock
+
+
+def sha_hex(h):
+    return binascii.hexlify(h.digest()).decode()
+
+
+class StageWriter:
+    """Split the signed concatenated artifact, hashing both package and files."""
+    def __init__(self, manifest):
+        self.manifest = manifest
+        self.total_hash = hashlib.sha256()
+        self.total = self.index = self.offset = 0
+        self.file = None
+        self.finished = False
+        recovery.clean_dir(recovery.BASE + '/stage')
+
+    def close(self):
+        if self.file:self.file.close();self.file = None
+
+    def write(self, data):
+        self.total += len(data)
+        if self.total > self.manifest['package_size']:raise ValueError('Updatepaket zu gross')
+        self.total_hash.update(data)
+        while data:
+            if self.index >= len(self.manifest['files']):raise ValueError('Zusaetzliche Updatedaten')
+            entry = self.manifest['files'][self.index]
+            if self.file is None:
+                self.file = open(recovery.BASE+'/stage/'+entry['name'],'wb')
+                self.file_hash = hashlib.sha256()
+            take = min(len(data), entry['size']-self.offset)
+            part = data[:take];data = data[take:]
+            self.file.write(part);self.file_hash.update(part);self.offset += take
+            if self.offset == entry['size']:
+                self.file.flush();self.close()
+                if sha_hex(self.file_hash) != entry['sha256']:raise ValueError('Datei-Pruefsumme falsch: '+entry['name'])
+                self.index += 1;self.offset = 0
+
+    def finish(self):
+        self.close()
+        if self.index != len(self.manifest['files']) or self.total != self.manifest['package_size']:
+            raise ValueError('Updatepaket unvollstaendig')
+        if sha_hex(self.total_hash) != self.manifest['package_sha256']:
+            raise ValueError('Paket-Pruefsumme falsch')
+        recovery.sync();self.finished = True
+
+
+def prepare_commit(manifest, previous, feed):
+    """Old files remain active until pending is durable; trial is boot-owned."""
+    small = {'release':manifest['release'],'files':manifest['files']}
+    recovery.validate_manifest(small)
+    for entry in small['files']:
+        path=recovery.BASE+'/stage/'+entry['name']
+        if recovery.digest_file(path,feed)!=entry['sha256']:
+            raise ValueError('Staging-Datei wurde veraendert')
+        if entry['name'].endswith('.py'):
+            with open(path) as f:code=compile(f.read(),entry['name'],'exec')
+            del code;gc.collect();feed()
+    recovery.clean_dir(recovery.BASE+'/backup')
+    backup={}
+    for name in [entry['name'] for entry in small['files']]+['config.json']:
+        path=recovery.active_path(name)
+        if recovery.exists(path):
+            recovery.copy_file(path,recovery.BASE+'/backup/'+name,feed)
+            backup[name]=recovery.digest_file(recovery.BASE+'/backup/'+name,feed)
+        else:backup[name]=None
+    recovery.write_json(recovery.STATE,{'phase':'pending','manifest':small,
+        'backup':backup,'previous':previous,'source':'signed-github','build':manifest['build']})
+
+
+class GitHubUpdater:
+    CHECK_MS=6*60*60*1000
+
+    def __init__(self, status, wifi, save, now, fetcher=HTTPSDownload):
+        self.get_status,self.wifi,self.save=status,wifi,save
+        self.fetcher=fetcher
+        self.clock=NetworkClock()
+        self.fetch=self.writer=None
+        self.candidate=None
+        self.state='idle'
+        self.message='Suche startet nach Verbindung mit dem Internet'
+        self.error=None
+        self.checked=False
+        self.checked_at=None
+        self.requested=True
+        self.next_try=now
+        self.started=now
+        self.restart_at=None
+        self.progress=0
+        self.healthy_loops=0
+        self.trial_state=recovery.state() if recovery.trial else None
+        self.rolled_back=recovery.state().get('rolled_back')
+
+    @property
+    def maintenance(self):
+        return self.state in ('downloading','verifying','backup','restarting') or self.restart_at is not None
+
+    def status(self):
+        trial = recovery.trial and self.trial_state and self.trial_state.get('source') == 'signed-github'
+        return {'installed':VERSION,'build':BUILD,'state':'probation' if trial else self.state,
+            'message':'Neue Version gestartet; Funktionspruefung laeuft' if trial else self.message,
+            'error':self.error,'available':self.candidate['release'] if self.candidate else None,
+            'notes':self.candidate['notes'] if self.candidate else '',
+            'progress':98 if trial else self.progress,'checked':self.checked,'rolled_back':self.rolled_back,
+            'source':'https://github.com/'+REPOSITORY+'/releases',
+            'verified':self.candidate is not None,'busy':self.maintenance}
+
+    def check(self):
+        if self.maintenance or recovery.trial:raise ValueError('Update laeuft bereits')
+        self.requested=True;self.next_try=None
+
+    def install(self, release):
+        status=self.get_status()
+        if self.maintenance or status.get('maintenance') or recovery.trial:
+            raise ValueError('Andere Wartung laeuft')
+        if status['valid']:
+            raise ValueError('Fuer die Installation bitte den Sender ausschalten')
+        if status['dirty']:
+            raise ValueError('Bitte zuerst die geaenderten Einstellungen speichern')
+        if status.get('error') or status.get('display_failed'):
+            raise ValueError('Bitte zuerst den angezeigten Geraetefehler beheben')
+        if self.candidate is None or release != self.candidate['release']:
+            raise ValueError('Bitte zuerst nach einem signierten Update suchen')
+        if not self.wifi.status()['connected']:
+            raise ValueError('Keine Internetverbindung ueber ein gespeichertes WLAN')
+        stats=os.statvfs(recovery.ROOT)
+        if stats[1]*stats[4] < self.candidate['package_size']*2+131072:
+            raise ValueError('Zu wenig Speicher fuer Update und Sicherung')
+        self.state='downloading';self.progress=0;self.error=None
+        self.message='Update wird heruntergeladen'
+        self.writer=StageWriter(self.candidate)
+        self.fetch=None
+
+    def cancel(self):
+        if self.state in ('backup','restarting') or recovery.trial:
+            raise ValueError('Aktivierung laeuft bereits')
+        if self.fetch:self.fetch.close()
+        if self.writer:self.writer.close()
+        self.fetch=self.writer=None
+        self.state='available' if self.candidate else 'idle'
+        self.message='Abgebrochen; bisherige Version unveraendert'
+        self.progress=0
+
+    def fail(self, message, now):
+        if self.fetch:self.fetch.close()
+        if self.writer:self.writer.close()
+        self.fetch=self.writer=None
+        self.state='error';self.error=message
+        self.message='Bisherige Version bleibt aktiv'
+        self.requested=False;self.next_try=now
+
+    def _trial(self, now):
+        if not recovery.trial or not self.trial_state or self.trial_state.get('source')!='signed-github':return
+        status=self.get_status()
+        if status.get('error') or status.get('display_failed'):
+            self.message='Neustart meldet Fehler; bisherige Version wird wiederhergestellt'
+            return  # Stable boot timer/watchdog will roll back; never self-confirm errors.
+        self.healthy_loops+=1
+        if ticks_diff(now,self.started)<10000 or self.healthy_loops<100:return
+        if (self.trial_state['manifest']['release']!=VERSION or self.trial_state.get('build')!=BUILD):
+            raise ValueError('Versionskennung nach Neustart stimmt nicht')
+        self.save({})
+        recovery.confirm(VERSION)
+        self.state='idle';self.progress=100;self.message='Update erfolgreich installiert'
+        self.requested=False;self.next_try=now
+
+    def step(self, now):
+        try:
+            self._trial(now)
+            if recovery.trial:return
+            if self.restart_at is not None:
+                if ticks_diff(now,self.restart_at)>=1000:
+                    import machine
+                    machine.reset()
+                return
+            network=self.wifi.status()
+            if not network.get('connected'):
+                if self.maintenance:self.fail('WLAN-Verbindung unterbrochen; bitte erneut installieren',now)
+                elif not self.fetch:self.message='Internet-WLAN verbinden, um nach Updates zu suchen'
+                return
+            dns=self.wifi.sta.ifconfig()[3]
+            if self.maintenance and self.get_status()['valid']:
+                self.fail('Sender eingeschaltet: Update abgebrochen, bisherige Version aktiv',now);return
+            if not self.clock.step(now,dns):
+                self.message=self.clock.error or 'Uhrzeit fuer sichere Verbindung wird abgefragt';return
+            if self.state=='downloading':
+                if self.fetch is None:
+                    url='https://github.com/'+REPOSITORY+'/releases/download/'+self.candidate['release']+'/firmware.bin'
+                    self.fetch=self.fetcher(url,dns,now,self.candidate['package_size'],self.writer.write)
+                done=self.fetch.step(now)
+                self.progress=min(85,self.writer.total*85//self.candidate['package_size'])
+                if done:
+                    if self.fetch.error:raise OSError(self.fetch.error)
+                    self.writer.finish();self.fetch=None;self.state='verifying'
+                    self.message='Signatur und Dateien werden vor Installation erneut geprueft'
+                return
+            if self.state=='verifying':
+                # The exact signed bytes are retained; revalidate, never trust UI fields.
+                self.candidate=verify_envelope(bytes(self.manifest_bytes),PUBLIC_KEY,hardware(),BUILD)
+                self.state='backup';self.progress=90;self.message='Bisherige Version und Einstellungen werden gesichert'
+                return
+            if self.state=='backup':
+                import machine
+                prepare_commit(self.candidate,VERSION,machine.WDT(timeout=2000).feed)
+                self.state='restarting';self.progress=95;self.message='Neustart und Funktionspruefung'
+                self.restart_at=now;return
+            if self.fetch:
+                if self.fetch.step(now):
+                    if self.fetch.error:raise OSError(self.fetch.error)
+                    self.fetch=None
+                    try:
+                        self.candidate=verify_envelope(bytes(self.manifest_bytes),PUBLIC_KEY,hardware(),BUILD)
+                        self.state='available';self.message='Signiertes, kompatibles Update verfuegbar'
+                    except ValueError as exc:
+                        if str(exc)=='Keine neuere freigegebene Version':
+                            self.candidate=None;self.state='current';self.message='Installierte Version ist aktuell'
+                        else:raise
+                    self.checked=True;self.checked_at=now;self.next_try=now;self.error=None
+                return
+            wait=self.CHECK_MS if self.checked else 60000
+            if not self.requested and self.next_try is not None and ticks_diff(now,self.next_try)<wait:return
+            # Do not run alongside a Mac upload or an asynchronous WLAN scan.
+            if self.get_status().get('maintenance') or self.wifi.scan_pending:return
+            self.requested=False;self.state='checking';self.error=None
+            self.candidate=None
+            self.message='Neue Versionen werden gesucht'
+            self.manifest_bytes=bytearray()
+            url='https://github.com/'+REPOSITORY+'/releases/latest/download/release.json'
+            self.fetch=self.fetcher(url,dns,now,16384,self.manifest_bytes.extend)
+        except (OSError,ValueError,TypeError,KeyError,MemoryError) as exc:
+            self.fail(str(exc) or 'Nicht genug Arbeitsspeicher fuer Update',now)
+<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>RC-Licht</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui,sans-serif;background:#101923;color:#e8f1f8}*{box-sizing:border-box}body{margin:0;padding:24px}main{max-width:900px;margin:auto}h1{font-size:30px;margin:0}h2{font-size:21px;margin:0 0 16px}h3{font-size:17px;margin:0}p{line-height:1.55}.muted{color:#b4c8d7}header{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:20px}nav{display:flex;gap:8px;flex-wrap:wrap}button,input,select{font:inherit;border:1px solid #476174;border-radius:8px;padding:11px}button{background:#77dbce;color:#10202b;cursor:pointer;min-height:44px;font-weight:600}button.secondary{background:#203244;color:#e8f1f8}button[aria-pressed=true]{outline:2px solid #77dbce;outline-offset:3px}button:disabled{opacity:.5;cursor:default}input,select{background:#152333;color:#e8f1f8;max-width:100%;width:100%;min-height:44px}input[type=number]{font-variant-numeric:tabular-nums}label{display:flex;flex-direction:column;gap:8px}section.panel,details{border:1px solid #385064;border-radius:12px;padding:20px;margin:0 0 16px}.row{display:flex;align-items:center;gap:10px;flex-wrap:wrap}.row>*{min-width:0}.spread{justify-content:space-between}.grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}.stack{display:flex;flex-direction:column;gap:14px}.switch{border-left:4px solid #77dbce;background:#1b2b3a;border-radius:6px;padding:14px}.switch strong,.switch span{display:block}.switch span{margin-top:7px}.badge{display:inline-block;background:#203244;border-radius:30px;padding:7px 12px;color:#c5e9e5;font-size:14px}small,.small{font-size:14px;line-height:1.5}.alert{color:#ffc898;white-space:pre-line}.success{color:#a1e8c5}#message{min-height:1.5em;margin:12px 0;white-space:pre-line}progress{width:100%;height:14px;accent-color:#77dbce}summary{cursor:pointer;min-height:28px;font-weight:600}details[open] summary{margin-bottom:20px}.setting-value{display:flex;align-items:center;gap:10px}.setting-value input{max-width:180px}.profile{display:flex;gap:12px;justify-content:space-between;align-items:center;border-bottom:1px solid #304658;padding:12px 0;flex-wrap:wrap}.profile:last-child{border:0}.profile-name{overflow-wrap:anywhere;flex:1;min-width:120px}.actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{font-size:14px}#release-notes{white-space:pre-line;overflow-wrap:anywhere}#save-bar{position:sticky;bottom:0;background:#101923;padding:16px 0;border-top:1px solid #385064}#settings-title{margin:8px 0 16px}a{color:#8fe8dc}footer{margin-top:24px;color:#b4c8d7;font-size:14px;line-height:1.5}[hidden]{display:none!important}@media(max-width:600px){body{padding:16px}.grid{grid-template-columns:1fr}section.panel,details{padding:16px}header{align-items:flex-start}nav{width:100%}nav button{flex:1}.profile{align-items:flex-start}}
+</style></head>
+<body><main>
+<header><div><h1>RC-Licht</h1><p class="muted small" id="connection">Verbindung zum Pico wird aufgebaut …</p></div><nav aria-label="Seiten"><button type="button" class="secondary" id="nav-home" aria-pressed="true">Startseite</button><button type="button" class="secondary" id="nav-settings" aria-pressed="false">Lichteinstellungen</button></nav></header>
+<p id="device-error" class="alert" role="alert"></p><p id="message" role="status" aria-live="polite"></p>
+<div id="home">
+<section class="panel"><div class="row spread"><h2>Dein Fahrzeug</h2><span id="radio" class="badge">Empfang wird geprüft</span></div><div class="grid"><div class="switch"><strong>Frontlicht · CH7</strong><span id="front-state">Noch kein Status</span></div><div class="switch"><strong>Dachlicht · CH9</strong><span id="roof-state">Noch kein Status</span></div></div><p id="effect-status" class="muted small"></p><button class="secondary" type="button" id="open-settings">Alle Lichteinstellungen öffnen</button></section>
+<section class="panel" aria-labelledby="updates-title"><div class="row spread"><h2 id="updates-title">Software-Updates</h2><span class="badge" id="installed">Version wird gelesen</span></div><p id="update-message">Updateprüfung wird vorbereitet …</p><p id="update-error" class="alert" role="alert"></p><p id="release-notes" class="muted small"></p><div id="progress-wrap" hidden><label for="update-progress">Installationsfortschritt <output id="progress-label">0 %</output></label><progress id="update-progress" value="0" max="100"></progress></div><div class="row"><button id="check-update" class="secondary" type="button">Nach Updates suchen</button><button id="install-update" type="button" hidden>Update installieren</button><button id="cancel-update" class="secondary" type="button" hidden>Download abbrechen</button></div><p class="muted small">Der Pico sucht automatisch nach neuen Versionen. Installiert wird erst nach deiner Bestätigung. Echtheit und Gerätekompatibilität werden geprüft; deine Einstellungen bleiben erhalten.</p><p class="small"><a id="release-link" href="https://github.com/maximum1908/pico-rc-licht/releases" target="_blank" rel="noopener noreferrer">Veröffentlichte Versionen</a></p></section>
+<section class="panel" aria-labelledby="wifi-title"><div class="row spread"><h2 id="wifi-title">WLAN-Verbindungen</h2><button id="scan-wifi" class="secondary" type="button">WLANs suchen</button></div><p id="wifi-status" class="muted">WLAN-Status wird gelesen …</p><p id="wifi-error" class="alert" role="alert"></p><form id="wifi-form" class="stack"><label>Gefundene WLANs<select id="networks"><option value="">WLAN suchen oder Namen eingeben</option></select></label><div class="grid"><label>WLAN-Name<input id="ssid" name="ssid" autocomplete="off" required maxlength="32" placeholder="Name deines 2,4-GHz-WLANs"></label><label>WLAN-Passwort<input id="wifi-password" type="password" name="password" autocomplete="new-password" maxlength="63" placeholder="Bei offenem WLAN leer lassen"></label></div><div><button id="save-wifi" type="submit">WLAN dauerhaft speichern</button></div></form><h3 style="margin-top:24px">Gespeicherte WLANs</h3><div id="profiles"><p class="muted small">Noch keine WLANs geladen.</p></div><p class="muted small">Bis zu acht Zugänge. Der Pico versucht sie in dieser Reihenfolge. Sein offener Hotspot „Pico-RC-Licht“ bleibt erreichbar. Für Suche und Änderungen bitte die Fernsteuerung ausschalten.</p></section>
+</div>
+<div id="settings" hidden><h2 id="settings-title">Lichteinstellungen</h2><p class="muted">Dieselben 18 Gruppen wie am Display. Die maximale Front- und Dachhelligkeit wirkt sofort; mit „Einstellungen speichern“ übernimmst du deine Änderungen dauerhaft.</p><form id="form"><div id="setting-groups"></div><div id="save-bar" class="row spread"><span class="small" id="dirty-status">Werte werden geladen …</span><button id="save" type="submit" disabled>Einstellungen speichern</button></div></form></div>
+<footer>Die Fernsteuerung schaltet die Lampen. Diese Seite stellt ihr Verhalten ein.<br>Direkt erreichbar unter <a href="http://192.168.4.1/">192.168.4.1</a>, solange du mit dem Pico-Hotspot verbunden bist.</footer>
+</main><script>
+'use strict';
+const token='__TOKEN__';
+const $=id=>document.getElementById(id);
+const fields=new Map(), baseline={}, dirty=new Set();
+let loaded=false,saving=false,reading=false,online=false,state=null,previewTimer=null,previewBusy=false;
+let requestChain=Promise.resolve();
+function request(path,data){const execute=()=>httpRequest(path,data);const next=requestChain.then(execute,execute);requestChain=next.catch(()=>{});return next;}
+const message=(text,error=false)=>{$('message').textContent=text;$('message').className=error?'alert':'success';};
+const toDisplay=(rule,value)=>rule.level?Math.round(value*100/255):value;
+const toRaw=(rule,value)=>rule.level?Math.round(Number(value)*255/100):Number(value);
+function page(settings){$('home').hidden=settings;$('settings').hidden=!settings;$('nav-home').setAttribute('aria-pressed',String(!settings));$('nav-settings').setAttribute('aria-pressed',String(settings));}
+$('nav-home').onclick=()=>page(false);$('nav-settings').onclick=$('open-settings').onclick=()=>page(true);
+async function httpRequest(path,data){const abort=new AbortController(),timer=setTimeout(()=>abort.abort(),12000);try{const response=await fetch(path,{method:data===undefined?'GET':'POST',cache:'no-store',signal:abort.signal,headers:data===undefined?{}:{'Content-Type':'application/json','X-Config-Token':token},body:data===undefined?undefined:JSON.stringify(data)});const result=await response.json();if(!response.ok)throw new Error(result.error||'Anfrage fehlgeschlagen');return result;}finally{clearTimeout(timer);}}
+function buildSettings(pages){$('setting-groups').replaceChildren();for(const section of pages){const details=document.createElement('details');details.open=section.title==='LICHT';const summary=document.createElement('summary');summary.textContent=section.title;details.append(summary);const grid=document.createElement('div');grid.className='grid';for(const rule of section.fields){const label=document.createElement('label');label.textContent=rule.label;const row=document.createElement('div');row.className='setting-value';const input=document.createElement(rule.options?'select':'input');input.name=rule.key;input.id='setting-'+rule.key;input.required=true;if(rule.options){for(const [value,text] of rule.options){const option=document.createElement('option');option.value=String(value);option.textContent=text;input.append(option);}}else{input.type='number';input.min=String(rule.min);input.max=String(rule.max);input.step='1';input.inputMode='numeric';input.dataset.displayStep=rule.step;}row.append(input);if(rule.unit){const unit=document.createElement('span');unit.textContent=rule.unit;row.append(unit);}label.append(row);grid.append(label);fields.set(rule.key,{input,rule});input.addEventListener('input',()=>edited(rule.key));}details.append(grid);$('setting-groups').append(details);}}
+function edited(key){dirty.add(key);dirtyStatus();if(key==='front_max'||key==='roof_max'){clearTimeout(previewTimer);previewTimer=setTimeout(preview,220);}}
+function dirtyStatus(){$('dirty-status').textContent=dirty.size?'Änderungen noch nicht gespeichert':state?.dirty?'Am Pico sind noch ungespeicherte Werte vorhanden':'Alle Einstellungen gespeichert';$('save').disabled=!loaded||saving||previewBusy||!online||!!state?.maintenance;}
+function changesFor(keys){const changes={},expected={};for(const key of keys){const {input,rule}=fields.get(key);if(!input.checkValidity())throw new Error('Bitte einen gültigen Wert für '+rule.label+' eingeben.');changes[key]=toRaw(rule,input.value);expected[key]=baseline[key];}return {changes,expected};}
+async function preview(){if(!loaded||saving||previewBusy||state?.maintenance||!online)return;const keys=['front_max','roof_max'].filter(key=>dirty.has(key));if(!keys.length)return;previewBusy=true;dirtyStatus();let applied=false;try{const draft=changesFor(keys);const result=await request('/api/brightness',draft);apply(result,keys);applied=true;message('Helligkeit übernommen. Zum dauerhaften Speichern „Einstellungen speichern“ wählen.');}catch(e){message(e.message,true);}finally{previewBusy=false;dirtyStatus();if(applied&&keys.some(key=>fields.get(key).input.checkValidity()&&toRaw(fields.get(key).rule,fields.get(key).input.value)!==baseline[key]))previewTimer=setTimeout(preview,220);}}
+function switchText(name,s){if(!s)return'Noch kein Status';if(s.position==='no_signal')return(s.fallback?(name==='roof'?'Notlicht · 30 % des Maximums':'Notlicht · Tagfahrlicht an, Scheinwerfer aus'):'Kein Signal · aus')+' · PWM '+s.pwm_percent+' %';const titles=name==='front'?{off:'0 · Aus',daylight:'1 · Tagfahrlicht',on:'2 · Tagfahrlicht + Frontscheinwerfer'}:{off:'0 · Aus',low:'1 · 30 %',on:'2 · 100 %'};return(titles[s.position]||'Schalterwert ungültig')+' · PWM '+s.pwm_percent+' %';}
+function drawNetworks(networks){const previous=$('networks').value;const first=document.createElement('option');first.value='';first.textContent=networks.length?'WLAN auswählen':'Keine WLANs gefunden – Name auch manuell möglich';$('networks').replaceChildren(first);for(const n of networks){const option=document.createElement('option');option.value=n.ssid;option.textContent=n.ssid+' · '+(n.secure?'geschützt':'offen')+' · '+n.rssi+' dBm';$('networks').append(option);}if(networks.some(n=>n.ssid===previous))$('networks').value=previous;}
+let networksSignature='',profilesSignature='';
+function drawProfiles(profiles){$('profiles').replaceChildren();if(!profiles.length){const p=document.createElement('p');p.className='muted small';p.textContent='Noch kein WLAN gespeichert.';$('profiles').append(p);}for(const p of profiles){const row=document.createElement('div');row.className='profile';const name=document.createElement('span');name.className='profile-name';name.textContent=p.priority+'. '+p.ssid;row.append(name);const actions=document.createElement('div');actions.className='actions';for(const [label,action] of [['Bevorzugen','first'],['Entfernen','remove']]){const button=document.createElement('button');button.type='button';button.className='secondary';button.textContent=label;button.disabled=!!state?.valid||!!state?.maintenance;button.onclick=async()=>{try{apply(await request('/api/wifi/profiles',{action,ssid:p.ssid}));message(action==='remove'?'WLAN entfernt.':'WLAN wird bevorzugt.');}catch(e){message(e.message,true);}};actions.append(button);}row.append(actions);$('profiles').append(row);}}
+function apply(d,acknowledged=[]){state=d;online=true;loaded=true;for(const [key,value] of Object.entries(d.config||{})){const item=fields.get(key);if(!item)continue;if(!dirty.has(key)||acknowledged.includes(key))baseline[key]=value;if(!dirty.has(key)&&document.activeElement!==item.input)item.input.value=String(toDisplay(item.rule,value));item.input.disabled=!!d.maintenance||saving;}$('connection').textContent=d.network?.connected?'Verbunden · Heim-WLAN '+d.network.ip:'Verbunden · Pico-Hotspot';$('device-error').textContent=d.error?d.error.join(' · '):d.display_failed?'Display nicht erreichbar':'';$('radio').textContent=d.valid?'ELRS verbunden':'Kein ELRS-Signal';for(const name of ['front','roof'])$(name+'-state').textContent=switchText(name,d.switches?.[name]);$('effect-status').textContent=d.demo_active?'Vorführung: '+d.demo_stage:d.hazard_reason==='failsafe'?'Failsafe · Warnblinker und Notlicht aktiv':d.hazard_reason==='emergency_brake'?'Notbremsung · Warnblinker aktiv':d.startup_active?'Begrüßung · LED-Leisten, Front und Dach':d.police_active?'Polizeilicht · '+(d.config.police_pattern===0?'USA':'Österreich'):'';
+const u=d.updates||{};$('installed').textContent='Installiert: '+(u.installed||'wird gelesen');$('update-message').textContent=u.available?'Neue Version '+u.available+' · '+u.message:u.message||'Updateprüfung wird vorbereitet';$('update-error').textContent=(u.error||'')+(u.rolled_back?'\nUpdate '+u.rolled_back+' wurde zurückgesetzt; die bisherige Version läuft.':'');$('release-notes').textContent=u.notes||'';$('install-update').hidden=!u.available||u.busy;$('install-update').disabled=!u.verified||!!d.valid||!!d.dirty||!!d.maintenance;$('install-update').textContent=u.available?'Version '+u.available+' installieren':'Update installieren';$('check-update').disabled=!!d.maintenance||u.state==='checking';$('cancel-update').hidden=u.state!=='downloading';$('progress-wrap').hidden=!u.busy&&!d.update_trial;$('update-progress').value=u.progress||0;$('progress-label').textContent=(u.progress||0)+' %';
+if(u.available&&(d.valid||d.dirty))$('update-message').textContent+=' · '+(d.valid?'Zur Installation Fernsteuerung ausschalten.':'Zuerst Einstellungen speichern.');
+const w=d.wifi||{profiles:[],networks:[]};$('wifi-status').textContent=w.scanning?'WLANs werden gesucht …':d.network?.connected?'Verbunden mit '+(w.ssid||'gespeichertem WLAN')+' · '+d.network.ip:d.network?.configured?'Verbindung zu einem gespeicherten WLAN wird aufgebaut.':'Noch keine Internetverbindung. Speichere hier ein WLAN.';$('wifi-error').textContent=w.error||d.network?.error||'';$('scan-wifi').disabled=!!d.valid||!!d.maintenance||w.scanning;$('save-wifi').disabled=!!d.valid||!!d.maintenance;const ns=JSON.stringify(w.networks||[]);if(ns!==networksSignature){drawNetworks(w.networks||[]);networksSignature=ns;}const ps=JSON.stringify([w.profiles||[],!!d.valid,!!d.maintenance]);if(ps!==profilesSignature){drawProfiles(w.profiles||[]);profilesSignature=ps;}dirtyStatus();}
+async function read(){if(reading||saving||previewBusy)return;reading=true;try{if(!fields.size){const schema=await request('/api/schema');buildSettings(schema.pages);}const next=await request('/api/config');if(state?.updates?.installed&&state.updates.installed!==next.updates?.installed&&!next.update_trial&&!next.maintenance&&!dirty.size){location.reload();return;}apply(next);}catch(e){online=false;$('connection').textContent=state?.updates?.busy?'Pico startet neu – Verbindung wird wiederhergestellt …':'Pico gerade nicht erreichbar – erneuter Versuch folgt';for(const name of ['front','roof'])$(name+'-state').textContent='Status nicht aktuell';$('radio').textContent='Status nicht aktuell';$('install-update').disabled=$('check-update').disabled=$('scan-wifi').disabled=$('save-wifi').disabled=true;dirtyStatus();}finally{reading=false;}}
+$('form').addEventListener('submit',async e=>{e.preventDefault();clearTimeout(previewTimer);if(!loaded||saving||previewBusy||!online||state?.maintenance)return;if(!dirty.size){message('Keine neuen Änderungen.');return;}if(!$('form').reportValidity())return;saving=true;const keys=[...dirty];try{const payload=changesFor(keys);const result=await request('/api/config',payload);for(const key of keys)dirty.delete(key);apply(result);message('Einstellungen dauerhaft gespeichert.');}catch(e){message(e.message,true);}finally{saving=false;for(const {input} of fields.values())input.disabled=!!state?.maintenance;dirtyStatus();}});
+$('networks').addEventListener('change',()=>{$('ssid').value=$('networks').value;});
+$('scan-wifi').onclick=async()=>{try{apply(await request('/api/wifi/scan',{}));}catch(e){message(e.message,true);}};
+$('wifi-form').addEventListener('submit',async e=>{e.preventDefault();if(!$('wifi-form').reportValidity())return;try{const data={action:'save',ssid:$('ssid').value,password:$('wifi-password').value};if(!data.password&&state?.wifi?.profiles.some(p=>p.ssid===data.ssid))delete data.password;apply(await request('/api/wifi/profiles',data));$('wifi-password').value='';message('WLAN dauerhaft gespeichert. Der Pico-Hotspot bleibt erreichbar.');}catch(e){message(e.message,true);}});
+$('check-update').onclick=async()=>{try{apply(await request('/api/update/check',{}));}catch(e){message(e.message,true);}};
+$('install-update').onclick=async()=>{const release=state?.updates?.available;if(!release||$('install-update').disabled)return;$('install-update').disabled=true;try{apply(await request('/api/update/install',{release}));message('Update bestätigt. Bitte den Pico eingeschaltet lassen.');}catch(e){message(e.message,true);await read();}};
+$('cancel-update').onclick=async()=>{try{apply(await request('/api/update/cancel',{}));message('Download abgebrochen. Die bisherige Version bleibt aktiv.');}catch(e){message(e.message,true);}};
+(async()=>{await read();setInterval(read,1800);})();
+</script></body></html>
+"""ST7789 240x240 driver; fixed Waveshare Pico-LCD-1.3 pinout.
+Register configuration based on the manufacturer's panel specification.
+Framebuffer words are byte swapped for the display's big-endian RGB565 bus.
+"""
+from machine import Pin, SPI
+import framebuf
+import time
+import pins
+
+
+def rgb(r, g, b):
+    value = ((r & 248) << 8) | ((g & 252) << 3) | (b >> 3)
+    return ((value & 255) << 8) | (value >> 8)
+
+
+class LCD(framebuf.FrameBuffer):
+    def __init__(self):
+        self.bl = Pin(pins.LCD_BL, Pin.OUT, value=0)
+        self.cs = Pin(pins.LCD_CS, Pin.OUT, value=1)
+        self.dc = Pin(pins.LCD_DC, Pin.OUT, value=0)
+        self.rst = Pin(pins.LCD_RST, Pin.OUT, value=1)
+        # SPI1 otherwise claims its default MISO pin GP8, which is LCD DC.
+        # This display is write-only: leave MISO explicitly disconnected.
+        self.spi = SPI(1, baudrate=30_000_000, polarity=0, phase=0,
+                       sck=Pin(pins.LCD_SCK), mosi=Pin(pins.LCD_MOSI),
+                       miso=None)
+        self.buffer = bytearray(240 * 240 * 2)
+        self.view = memoryview(self.buffer)
+        super().__init__(self.buffer, 240, 240, framebuf.RGB565)
+        self.glyph = framebuf.FrameBuffer(bytearray(8), 8, 8, framebuf.MONO_HLSB)
+        self.rst(0)
+        time.sleep_ms(20)
+        self.rst(1)
+        time.sleep_ms(120)
+        self.command(0x01)
+        time.sleep_ms(150)
+        self.command(0x11)
+        time.sleep_ms(120)
+        self.command(0x36, b'\x70')
+        self.command(0x3A, b'\x55')
+        self.command(0xB2, b'\x0c\x0c\x00\x33\x33')
+        self.command(0xB7, b'\x35')
+        self.command(0xBB, b'\x19')
+        self.command(0xC0, b'\x2c')
+        self.command(0xC2, b'\x01')
+        self.command(0xC3, b'\x12')
+        self.command(0xC4, b'\x20')
+        self.command(0xC6, b'\x0f')
+        self.command(0xD0, b'\xa4\xa1')
+        self.command(0x21)
+        self.command(0x29)
+        self.row = 240
+
+    def command(self, cmd, data=None):
+        self.cs(0)
+        try:
+            self.dc(0)
+            self.spi.write(bytes((cmd,)))
+            if data:
+                self.dc(1)
+                self.spi.write(data)
+        finally:
+            self.cs(1)
+
+    def big_text(self, text, x, y, color, scale=1):
+        if scale == 1:
+            self.text(text, x, y, color)
+            return
+        for char in text:
+            self.glyph.fill(0)
+            self.glyph.text(char, 0, 0, 1)
+            for gy in range(8):
+                for gx in range(8):
+                    if self.glyph.pixel(gx, gy):
+                        self.fill_rect(x + gx * scale, y + gy * scale, scale, scale, color)
+            x += 8 * scale
+
+    def start(self):
+        self.row = 0
+
+    def flush_step(self):
+        # One 16-row transfer per application loop, never a blocking full frame.
+        if self.row >= 240:
+            return
+        y = self.row
+        end = min(y + 16, 240)
+        self.command(0x2A, b'\x00\x00\x00\xef')
+        self.command(0x2B, bytes((0, y, 0, end - 1)))
+        self.command(0x2C)
+        self.cs(0)
+        try:
+            self.dc(1)
+            self.spi.write(self.view[y * 480:end * 480])
+        finally:
+            self.cs(1)
+        self.row = end
+        if end == 240:
+            self.bl(1)
+from machine import Pin, PWM
+# Initialise safe outputs before importing application/network modules.
+Pin(22, Pin.OUT, value=0)
+Pin(28, Pin.OUT, value=0)
+roof = PWM(Pin(22), freq=1000, duty_u16=0)
+front = PWM(Pin(28), freq=1000, duty_u16=0)
+import machine
+# Network/display initialization may exceed the normal 2-s runtime watchdog.
+# This also covers an OTA trial whose watchdog is already running in boot.py.
+watchdog = machine.WDT(timeout=8000)
+
+
+def all_off():
+    roof.duty_u16(0)
+    front.duty_u16(0)
+
+
+try:
+    import time
+    import machine
+    import network
+    import neopixel
+    import settings
+    from core import Parser, Controller, LightDemo, switch
+    from web import Web
+    from secrets import AP_SSID
+    import update_boot
+    from remote import Remote
+    from wifi import HomeWifi, Discovery
+    from portal import CaptiveDNS
+    from github_update import GitHubUpdater
+    import binascii
+
+    import pins
+    pins.validate()
+    error = None
+    remote = None
+    updater = None
+    captive = None
+    panel = None
+    display_failed = False
+    try:
+        from panel import Panel
+        panel = Panel()
+    except Exception as exc:
+        print('DISPLAY:', repr(exc))
+        display_failed = True
+    config = settings.load()
+    saved_config = dict(config)
+    if settings.LOAD_ERROR:
+        error = ('KONFIGURATION', 'Standardwerte geladen', 'Bitte pruefen und speichern')
+    control = Controller()
+    light_demo = LightDemo()
+    parser = Parser()
+    uart_overflows = 0
+    uart = machine.UART(pins.UART_ID, baudrate=pins.CRSF_BAUD, bits=8, parity=None, stop=1,
+                        rx=Pin(pins.RX), tx=Pin(pins.TX), rxbuf=4096, timeout=0, timeout_char=0)
+    strips = [neopixel.NeoPixel(Pin(pin), count)
+              for pin, count in pins.STRIPS]
+    for strip in strips:
+        strip.fill((0, 0, 0))
+        strip.write()
+
+    ap = None
+    try:
+        # Open AP requested by the user; writes require separate HMAC authentication.
+        ap = network.WLAN(network.AP_IF)
+        ap.active(False)
+        ap.config(essid=AP_SSID, security=0)
+        ap.ifconfig(('192.168.4.1', '255.255.255.0', '192.168.4.1', '192.168.4.1'))
+        ap.active(True)
+        captive = CaptiveDNS()
+        print('Konfiguration: http://192.168.4.1')
+    except Exception as exc:
+        error = ('WLAN-FEHLER', 'Hotspot nicht verfuegbar', 'Neustart erforderlich')
+        print('WLAN:', repr(exc))
+
+    home_wifi = HomeWifi()
+    device_id = binascii.hexlify(machine.unique_id()).decode()
+    discovery = Discovery(device_id)
+
+    def status():
+        now = time.ticks_ms()
+        control.update_effects(now, config)
+        switches = control.switch_status(now, config)
+        actual = lamp_duties()
+        for i, name in enumerate(('roof', 'front')):
+            switches[name]['pwm_percent'] = round(actual[i] * 100 / 65535, 1)
+        return {'error': error, 'display_failed': display_failed,
+                'uptime_ms': now,
+                'receiver': {'model': pins.RECEIVER, 'rx_gpio': pins.RX, 'baudrate': pins.CRSF_BAUD,
+                    'uart_overflows': uart_overflows,
+                    'bytes': parser.bytes_received, 'crc_errors': parser.crc_errors,
+                    'rc_frames': parser.rc_frames, 'lq_frames': parser.lq_frames,
+                    'rc_age_ms': time.ticks_diff(now, control.rc_at) if control.rc_at is not None else None,
+                    'lq_age_ms': time.ticks_diff(now, control.lq_at) if control.lq_at is not None else None},
+                'remote_only': False,
+                'demo_active': light_demo.active, 'demo_stage': light_demo.stage,
+                'maintenance': remote.maintenance if remote else update_boot.trial,
+                'update_trial': update_boot.trial, 'network': home_wifi.status(),
+                'wifi': {'profiles': home_wifi.public_profiles(), 'ssid': home_wifi.current,
+                    'networks': home_wifi.scan_result, 'scanning': home_wifi.scan_pending,
+                    'error': home_wifi.scan_error},
+                'updates': updater.status() if updater else None,
+                'hazard_reason': control.hazard_reason,
+                'startup_active': control.startup_at is not None,
+                'police_active': control.police_active,
+                'dirty': config != saved_config, 'ever_valid': control.ever_valid,
+                'config': config, 'valid': control.healthy(now),
+                'armed': control.armed, 'lq': control.lq,
+                'channels': control.channels[:9],
+                'switches': switches}
+
+    def lamp_duties():
+        manager = globals().get('remote')
+        loader = globals().get('update_boot')
+        github = globals().get('updater')
+        demo = globals().get('light_demo')
+        maintenance = ((manager is not None and manager.maintenance) or
+                       (loader is not None and loader.trial) or
+                       (github is not None and github.maintenance))
+        now = time.ticks_ms()
+        if demo is not None:
+            demo.step(now, not maintenance and not control.ever_valid and not error
+                      and not globals().get('display_failed', False))
+        if maintenance:
+            return (0, 0)
+        if demo is not None and demo.active:
+            return demo.pwm(config)
+        return control.pwm(now, config)
+
+    def demonstrate(action):
+        if action == 'stop':
+            light_demo.stop()
+        elif action == 'start':
+            light_demo.start(time.ticks_ms(), config)
+
+    def preview_brightness(data):
+        if not isinstance(data, dict) or not data or any(
+                key not in ('roof_max', 'front_max') for key in data):
+            raise ValueError('Nur Dach- und Fronthelligkeit erlaubt')
+        preview_display(data)
+
+    def preview_display(data):
+        global config
+        if not isinstance(data, dict) or not data or any(key not in settings.SCHEMA for key in data):
+            raise ValueError('Ungueltige Displayeinstellung')
+        new = dict(config)
+        new.update(data)
+        config = settings.validate(new)
+        # Settings do not modify the received switch positions or link history.
+        duties = lamp_duties()
+        roof.duty_u16(duties[0])
+        front.duty_u16(duties[1])
+
+    def save_config(data):
+        global config, saved_config, error
+        if not isinstance(data, dict):
+            raise ValueError('Konfiguration muss ein Objekt sein')
+        new = dict(config)
+        new.update(data)
+        new = settings.validate(new)
+        # Outputs are off during flash writes; normal/fallback values return after.
+        all_off()
+        try:
+            settings.save(new)
+            config = new
+            saved_config = dict(new)
+            if error and error[0] in ('SPEICHERFEHLER', 'KONFIGURATION'):
+                error = None
+        except OSError:
+            error = ('SPEICHERFEHLER', 'Nicht dauerhaft gespeichert', 'B+Y halten zum Wiederholen')
+            raise
+        finally:
+            # A real receive timeout restores the fallback outputs instead.
+            duties = lamp_duties()
+            roof.duty_u16(duties[0])
+            front.duty_u16(duties[1])
+
+    def save_display(data):
+        global saved_config, error
+        # Persist only the local button choices, not unsaved web previews.
+        if not isinstance(data, dict) or not data or any(k not in settings.SCHEMA for k in data):
+            raise ValueError('Ungueltige Displayeinstellung')
+        new = dict(saved_config)
+        new.update(data)
+        # Keep the coupled onset, hysteresis and full-brightness limits valid,
+        # even when the webpage has an unsaved change to another brake limit.
+        brake_limits = ('brake_threshold', 'brake_hysteresis', 'brake_full_pct')
+        if any(key in data for key in brake_limits):
+            for key in brake_limits:
+                new[key] = config[key]
+        new = settings.validate(new)
+        if new == saved_config:
+            return
+        all_off()
+        try:
+            settings.save(new)
+            saved_config = new
+            if error and error[0] == 'SPEICHERFEHLER':
+                error = None
+        except OSError:
+            error = ('SPEICHERFEHLER', 'Nicht dauerhaft gespeichert', 'B+Y halten zum Wiederholen')
+            raise
+        finally:
+            duties = lamp_duties()
+            roof.duty_u16(duties[0])
+            front.duty_u16(duties[1])
+
+    def browser_action(path, data):
+        if remote and remote.maintenance and path != '/api/update/cancel':
+            raise ValueError('Wartung laeuft; bitte warten')
+        if path in ('/api/config', '/api/brightness'):
+            changes, expected = data.get('changes'), data.get('expected')
+            if (not isinstance(changes, dict) or not changes or not isinstance(expected, dict) or
+                    set(changes) != set(expected) or any(key not in settings.SCHEMA for key in changes)):
+                raise ValueError('Ungueltige Einstellungen')
+            if any(config[key] != expected[key] for key in expected):
+                raise ValueError('Konflikt: Werte inzwischen am Display oder im Browser geaendert')
+            if path == '/api/brightness':
+                preview_brightness(changes)
+            else:
+                preview_display(changes)
+                save_display(changes)
+        elif path == '/api/wifi/scan':
+            home_wifi.request_scan(control.healthy(time.ticks_ms()))
+        elif path == '/api/wifi/profiles':
+            if control.healthy(time.ticks_ms()):
+                raise ValueError('Fuer die WLAN-Einrichtung bitte den Sender ausschalten')
+            home_wifi.edit(data)
+        elif path == '/api/update/check':
+            updater.check()
+        elif path == '/api/update/install':
+            updater.install(data.get('release'))
+        elif path == '/api/update/cancel':
+            updater.cancel()
+        else:
+            raise ValueError('Unbekannte Aktion')
+
+    updater = GitHubUpdater(status, home_wifi, save_config, time.ticks_ms())
+    web = None
+    try:
+        if ap is not None and ap.active():
+            remote = Remote(status, save_config, preview_brightness, device_id, time.ticks_ms(),
+                            demonstrate, lambda: updater.maintenance)
+            web = Web(status, save_config, preview_brightness, remote, browser_action)
+    except Exception as exc:
+        error = ('WEB-FEHLER', 'Webseite nicht verfuegbar', 'Neustart erforderlich')
+        print('WEB:', repr(exc))
+    watchdog = machine.WDT(timeout=2000)
+    last_led = time.ticks_ms()
+    previous = None
+    while True:
+        now = time.ticks_ms()
+        control.check(now)
+        if remote is not None:
+            remote.step(now)
+        maintenance = (remote.maintenance if remote else update_boot.trial)
+        duties = lamp_duties()
+        roof.duty_u16(duties[0])
+        front.duty_u16(duties[1])
+        pending = uart.any()
+        if pending > 2048:  # Flush stale commands and use the fallback immediately.
+            uart_overflows += 1
+            uart.read()
+            parser = Parser()
+            control.disconnect()
+        elif pending:
+            for kind, value in parser.feed(uart.read(min(pending, 1024)), now):
+                control.receive(kind, value, now, config)
+        duties = lamp_duties()
+        roof.duty_u16(duties[0])
+        front.duty_u16(duties[1])
+        if time.ticks_diff(now, last_led) >= 20:
+            pixels = ([[(0, 0, 0)] * strip.n for strip in strips] if maintenance else
+                      light_demo.lights() if light_demo.active else control.lights(now, config))
+            if pixels != previous:
+                for index, (strip, values) in enumerate(zip(strips, pixels)):
+                    if previous is not None and previous[index] == values:
+                        continue
+                    for i, color in enumerate(values):
+                        strip[i] = color
+                    strip.write()
+                previous = pixels
+            last_led = now
+        if web is not None:
+            web.step()
+        if captive is not None:
+            captive.step()
+        discovery.step()
+        if panel is not None:
+            try:
+                panel.step(time.ticks_ms(), status(), preview_display, save_config, save_display)
+            except Exception as exc:
+                print('DISPLAY:', repr(exc))
+                panel = None
+                display_failed = True
+        updater.step(time.ticks_ms())
+        home_wifi.step(time.ticks_ms(), control.healthy(time.ticks_ms()),
+                       remote.maintenance if remote else update_boot.trial)
+        # A newly accepted update blanks outputs before the next loop.
+        maintenance = (remote.maintenance if remote else update_boot.trial)
+        duties = lamp_duties()
+        roof.duty_u16(duties[0])
+        front.duty_u16(duties[1])
+        watchdog.feed()
+        time.sleep_ms(1)
+except BaseException as exc:
+    all_off()
+    # Also darken WS2812 LEDs if setup completed far enough.
+    for strip in globals().get('strips', []):
+        strip.fill((0, 0, 0))
+        strip.write()
+    if globals().get('update_boot') is not None and update_boot.trial:
+        machine.reset()  # Unconfirmed application will be rolled back by boot.py.
+    if isinstance(exc, Exception) and globals().get('panel') is not None:
+        try:
+            panel.fatal()
+            print('FATAL:', repr(exc))
+            # Keep the fault visible with lamps off; explicit restart required.
+            while True:
+                if globals().get('watchdog') is not None:
+                    watchdog.feed()
+                time.sleep_ms(100)
+        except Exception:
+            pass
+    raise
+"""Two settings per page; four-way navigation and row-specific +/- keys."""
+from core import ticks_diff
+from buttons import brightness_step
+from settings import SCHEMA
+
+# A/B = first row +/-, X/Y = second row +/-. No selection or edit mode.
+PAGES = (
+    ('LICHT', (('front_max', 'Front', 5), ('roof_max', 'Dach', 5))),
+    ('BLINKER', (('blink_period', 'Blinkdauer', 50), ('indicator_level', 'Helligkeit', 'level'))),
+    ('BLINKFARBE', (('indicator_tone', 'Orangeton', 5), ('steer_threshold', 'Lenkschwelle', 5))),
+    ('LENK/BREMS', (('steer_reverse', 'Lenkrichtung', 'bool'), ('brake_direction', 'Bremsrichtung', 'direction'))),
+    ('BREMSLICHT', (('brake_level', 'Maximum', 'level'), ('brake_full_pct', 'Max. bei', 5))),
+    ('BREMSSTART', (('brake_threshold', 'Bremsschwelle', 1), ('brake_hysteresis', 'Hysterese', 1))),
+    ('GAS-MITTE', (('brake_center', 'Gas-Mitte CH1', 10), ('kitt_deadband', 'Gas-Neutral', 1))),
+    ('TAGLICHT', (('white_level', 'Tagfahrlicht', 'level'), ('daylight_boost', 'Gas -> 100%', 'bool'))),
+    ('KITT', (('kitt_level', 'KITT Rot', 'level'), ('kitt_period', 'KITT Dauer', 100))),
+    ('KITT-START', (('kitt_wait_ms', 'Wartezeit', 100), ('kitt_in_off', 'KITT CH7 AUS', 'bool'))),
+    ('FRONTLAUF', (('reverse_0', 'Vorne links', 'bool'), ('reverse_1', 'Vorne rechts', 'bool'))),
+    ('LED-BAND', (('front_reversed', 'Front-Eingang', 'bool'), ('rear_tail_level', 'Ruecklicht', 'level'))),
+    ('HECK UNTEN', (('reverse_2', 'Unten links', 'bool'), ('reverse_3', 'Unten rechts', 'bool'))),
+    ('HECK OBEN', (('upper_reverse_0', 'Oben links', 'bool'), ('upper_reverse_1', 'Oben rechts', 'bool'))),
+    ('WARNLICHT', (('hazard_after_ms', 'Warn-Nachlauf', 100), ('emergency_window_ms', 'Gas->Bremse', 100))),
+    ('NOTBREMSE', (('emergency_gas_threshold', 'Gas ab', 5), ('emergency_brake_threshold', 'Vollbremse ab', 5))),
+    ('SPEZIAL', (('startup_show', 'Startshow', 'bool'), ('startup_duration_ms', 'Dauer', 500))),
+    ('POLIZEI', (('police_pattern', 'Muster', 'bool'), ('police_period', 'Zyklusdauer', 100))),
+)
+
+
+class Joystick:
+    """Debounced four directions; centre contact is ignored completely."""
+    def __init__(self):
+        self.raw = (False,) * 4
+        self.changed = 0
+        self.ready = False
+        self.active = None
+        self.since = 0
+        self.repeat_at = 0
+        self.latched = False
+
+    def step(self, pressed, now):
+        pressed = tuple(pressed[:4])
+        if pressed != self.raw:
+            self.raw, self.changed = pressed, now
+        if ticks_diff(now, self.changed) < 35:
+            return None
+        count = sum(pressed)
+        if not self.ready or self.latched:
+            if not count:
+                self.ready, self.latched = True, False
+            return None
+        if count > 1:
+            self.active = None
+            self.latched = True
+            return None
+        if not count:
+            self.active = None
+            return None
+        index = pressed.index(True)
+        if self.active is not None and self.active != index:
+            self.active = None
+            self.latched = True
+            return None
+        if self.active != index:
+            self.active, self.since, self.repeat_at = index, now, now
+            return ('up', 'down', 'left', 'right')[index]
+        if ticks_diff(now, self.since) >= 500 and ticks_diff(now, self.repeat_at) >= 180:
+            self.repeat_at = now
+            return ('up', 'down', 'left', 'right')[index]
+        return None
+
+
+def display_value(key, config):
+    value = config[key]
+    if key in ('front_max', 'roof_max', 'steer_threshold', 'brake_threshold', 'brake_hysteresis', 'kitt_deadband',
+               'emergency_gas_threshold', 'emergency_brake_threshold', 'brake_full_pct'):
+        return '%d%%' % value
+    if key in ('brake_level', 'white_level', 'kitt_level', 'rear_tail_level', 'indicator_level'):
+        return '%d%%' % ((value * 100 + 127) // 255)
+    if key in ('blink_period', 'kitt_period', 'police_period'):
+        return '%d ms' % value
+    if key in ('hazard_after_ms', 'emergency_window_ms', 'kitt_wait_ms', 'startup_duration_ms'):
+        return '%d.%d s' % (value // 1000, value % 1000 // 100)
+    if key == 'indicator_tone':
+        return '%d%% Gelb' % value
+    if key == 'police_pattern':
+        return 'USA' if value == 0 else 'Austria'
+    if key in ('startup_show', 'daylight_boost'):
+        return 'Ein' if value else 'Aus'
+    if key == 'front_reversed':
+        return 'DIN rechts' if value else 'DIN links'
+    if key == 'kitt_in_off':
+        return 'Erlaubt' if value else 'Aus'
+    if key == 'brake_direction':
+        return 'CH1 -' if value < 0 else 'CH1 +'
+    if key == 'steer_reverse' or key.startswith('reverse_') or key.startswith('upper_reverse_'):
+        return 'Umgekehrt' if value else 'Normal'
+    return str(value)
+
+
+def setting_change(item, direction, config):
+    key, _, step = item
+    value = config[key]
+    if step == 'bool':
+        new = 1 if direction > 0 else 0
+    elif step == 'direction':
+        new = 1 if direction > 0 else -1
+    elif step == 'level':
+        percent = (value * 100 + 127) // 255
+        new = (brightness_step(percent, direction) * 255 + 50) // 100
+    else:
+        new = ((value // step + 1) * step if direction > 0
+               else ((value - 1) // step) * step)
+    _, low, high = SCHEMA[key]
+    if key == 'brake_threshold':
+        low = max(low, config['brake_hysteresis'] + 1)
+        high = min(high, config['brake_full_pct'] - 1)
+    elif key == 'brake_full_pct':
+        low = max(low, config['brake_threshold'] + 1)
+    elif key == 'brake_hysteresis':
+        high = min(high, config['brake_threshold'] - 1)
+    new = max(low, min(high, new))
+    return {key: new} if new != value else {}
+
+
+class Menu:
+    def __init__(self):
+        self.home()
+
+    def home(self):
+        self.page = 0
+
+    def change_page(self, direction):
+        self.page = (self.page + direction) % len(PAGES)
+
+    def signature(self):
+        return (self.page,)
+
+    def handle(self, event, config=None):
+        if event in ('up', 'left'):
+            self.change_page(-1)
+        elif event in ('down', 'right'):
+            self.change_page(1)
+        return {}
+
+    def adjust(self, row, direction, config):
+        if row not in (0, 1):
+            return {}
+        item = PAGES[self.page][1][row]
+        return setting_change(item, direction, config) if item[0] is not None else {}
+"""Bounded, cooperative DNS/NTP/HTTPS for the RP2 lighting loop.
+
+No getaddrinfo, blocking TCP connect, TLS handshake or whole-file download.
+Only fixed GitHub hosts; TLS certificate and hostname validation are mandatory.
+"""
+import socket
+import select
+import struct
+import os
+import time
+from core import ticks_diff
+
+HOSTS = ('github.com', 'api.github.com', 'objects.githubusercontent.com',
+         'release-assets.githubusercontent.com', 'raw.githubusercontent.com')
+AGAIN = (11, 35, 36, 114, 115, 119, -26880, -26752)
+
+
+def url_parts(url):
+    if not isinstance(url, str) or not url.startswith('https://') or len(url) > 4096:
+        raise ValueError('Nur HTTPS-Updates von GitHub erlaubt')
+    authority, _, path = url[8:].partition('/')
+    if authority not in HOSTS or any(ord(c) < 33 or ord(c) > 126 for c in url) or '#' in url:
+        raise ValueError('Unzulaessige Updateadresse')
+    return authority, '/' + path
+
+
+def dns_name(packet, offset):
+    end = None
+    labels = []
+    visited = set()
+    for _ in range(64):
+        if offset >= len(packet) or offset in visited:raise ValueError('DNS-Name ungueltig')
+        visited.add(offset)
+        size = packet[offset];offset += 1
+        if size == 0:return '.'.join(labels), end if end is not None else offset
+        if size & 0xc0 == 0xc0:
+            if offset >= len(packet):raise ValueError('DNS-Zeiger ungueltig')
+            if end is None:end = offset + 1
+            offset = ((size & 63) << 8) | packet[offset]
+        elif size <= 63 and offset + size <= len(packet):
+            labels.append(packet[offset:offset+size].decode().lower());offset += size
+        else:raise ValueError('DNS-Name ungueltig')
+    raise ValueError('DNS-Name zu lang')
+
+
+class DNSQuery:
+    def __init__(self, hostname, server, now):
+        self.host = hostname.lower()
+        self.ident = os.urandom(2)
+        self.started = now
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.setblocking(False)
+        self.sock.connect((server, 53))
+        question = b''.join(bytes((len(p),)) + p.encode() for p in hostname.split('.')) + b'\0\0\1\0\1'
+        self.sock.send(self.ident + b'\x01\0\0\1\0\0\0\0\0\0' + question)
+
+    def close(self):
+        if self.sock:self.sock.close();self.sock = None
+
+    def step(self, now):
+        if ticks_diff(now, self.started) > 5000:
+            self.close();raise OSError('DNS-Zeitlimit erreicht')
+        try:packet = self.sock.recv(1500)
+        except OSError as exc:
+            if exc.args[0] in AGAIN:return None
+            raise
+        if len(packet) < 12 or packet[:2] != self.ident:return None
+        _, flags, questions, answers, _, _ = struct.unpack('!6H', packet[:12])
+        if not flags & 0x8000 or flags & 0x0200 or flags & 15 or questions != 1 or answers > 32:
+            raise OSError('DNS-Antwort ungueltig')
+        name, at = dns_name(packet, 12)
+        if name != self.host or packet[at:at+4] != b'\0\1\0\1':
+            raise OSError('DNS-Frage stimmt nicht ueberein')
+        at += 4
+        for _ in range(answers):
+            _, at = dns_name(packet, at)
+            if at + 10 > len(packet):raise OSError('DNS-Antwort verkuerzt')
+            kind, cls, _, size = struct.unpack('!HHIH', packet[at:at+10]);at += 10
+            if at + size > len(packet):raise OSError('DNS-Antwort verkuerzt')
+            if kind == 1 and cls == 1 and size == 4:
+                result = '.'.join(str(v) for v in packet[at:at+4]);self.close();return result
+            at += size
+        raise OSError('Keine IPv4-Adresse fuer Updatequelle')
+
+
+class NetworkClock:
+    def __init__(self):
+        self.dns = self.sock = None
+        self.started = None
+        self.retry_at = None
+        self.error = None
+
+    def ready(self):
+        return 2025 <= time.gmtime()[0] <= 2099
+
+    def close(self):
+        if self.dns:self.dns.close();self.dns = None
+        if self.sock:self.sock.close();self.sock = None
+
+    def step(self, now, server):
+        if self.ready():self.close();return True
+        try:
+            if self.started is None:
+                if self.retry_at is not None and ticks_diff(now, self.retry_at) < 60000:return False
+                self.dns = DNSQuery('pool.ntp.org', server, now);self.started = now
+            if ticks_diff(now, self.started) > 10000:raise OSError('Zeitserver nicht erreichbar')
+            if self.dns:
+                address = self.dns.step(now)
+                if address:
+                    self.dns = None
+                    self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                    self.sock.setblocking(False);self.sock.connect((address, 123))
+                    self.token = os.urandom(8)
+                    self.sock.send(b'\x23' + b'\0' * 39 + self.token)
+            elif self.sock:
+                try:data = self.sock.recv(128)
+                except OSError as exc:
+                    if exc.args[0] in AGAIN:return False
+                    raise
+                if (len(data) < 48 or data[0] >> 6 == 3 or data[0] & 7 != 4 or
+                        not 1 <= data[1] <= 15 or data[24:32] != self.token):
+                    raise OSError('Zeitserver-Antwort ungueltig')
+                seconds = struct.unpack('!I', data[40:44])[0]
+                epoch = 3155673600 if time.gmtime(0)[0] == 2000 else 2208988800
+                stamp = time.gmtime(seconds - epoch)
+                if not 2025 <= stamp[0] <= 2099:raise OSError('Unplausible Netzwerkzeit')
+                import machine
+                machine.RTC().datetime((stamp[0],stamp[1],stamp[2],stamp[6],stamp[3],stamp[4],stamp[5],0))
+                self.close();self.error = None
+                return True
+        except (OSError, ValueError) as exc:
+            self.close();self.started = None;self.retry_at = now
+            self.error = 'Uhrzeit noch nicht verfuegbar; Updatepruefung wartet'
+        return False
+
+
+class BodyDecoder:
+    """HTTP body framing; rejects truncation, ambiguous lengths and overrun."""
+    def __init__(self, headers, maximum, sink):
+        self.maximum, self.sink = maximum, sink
+        self.count = 0
+        self.finished = False
+        self.buffer = b''
+        transfer = headers.get('transfer-encoding')
+        length = headers.get('content-length')
+        if transfer and (transfer.lower() != 'chunked' or length is not None):
+            raise ValueError('Ungueltige HTTP-Laenge')
+        if headers.get('content-encoding', 'identity').lower() != 'identity':
+            raise ValueError('Komprimierte HTTP-Antwort nicht unterstuetzt')
+        self.chunked = bool(transfer)
+        self.remaining = None if length is None else int(length)
+        if self.remaining is not None and not 0 <= self.remaining <= maximum:
+            raise ValueError('Updateantwort zu gross')
+        self.chunk = None
+        self.trailer = False
+
+    def emit(self, data):
+        self.count += len(data)
+        if self.count > self.maximum:raise ValueError('Updateantwort zu gross')
+        if data:self.sink(data)
+
+    def feed(self, data):
+        if self.finished:
+            if data:raise ValueError('Daten nach HTTP-Ende')
+            return
+        if not self.chunked:
+            if self.remaining is not None and len(data) > self.remaining:raise ValueError('HTTP-Antwort zu lang')
+            self.emit(data)
+            if self.remaining is not None:
+                self.remaining -= len(data);self.finished = self.remaining == 0
+            return
+        self.buffer += data
+        while self.buffer:
+            if self.trailer:
+                if self.buffer.startswith(b'\r\n'):
+                    self.buffer = self.buffer[2:];self.finished = True
+                elif b'\r\n\r\n' in self.buffer:
+                    end = self.buffer.index(b'\r\n\r\n');self.buffer = self.buffer[end+4:];self.finished = True
+                elif len(self.buffer) > 2048:raise ValueError('HTTP-Trailer zu gross')
+                if self.finished and self.buffer:raise ValueError('Daten nach HTTP-Ende')
+                return
+            if self.chunk is None:
+                end = self.buffer.find(b'\r\n')
+                if end < 0:
+                    if len(self.buffer) > 128:raise ValueError('HTTP-Chunk ungueltig')
+                    return
+                token = self.buffer[:end].split(b';',1)[0]
+                if not token or any(c not in b'0123456789abcdefABCDEF' for c in token):raise ValueError('HTTP-Chunk ungueltig')
+                self.chunk = int(token,16);self.buffer = self.buffer[end+2:]
+                if self.chunk > self.maximum - self.count:raise ValueError('HTTP-Chunk zu gross')
+                if self.chunk == 0:self.trailer = True;continue
+            if self.chunk:
+                length = min(self.chunk,len(self.buffer));self.emit(self.buffer[:length])
+                self.buffer = self.buffer[length:];self.chunk -= length
+            if self.chunk == 0:
+                if len(self.buffer) < 2:return
+                if self.buffer[:2] != b'\r\n':raise ValueError('HTTP-Chunkabschluss fehlt')
+                self.buffer = self.buffer[2:];self.chunk = None
+
+    def eof(self):
+        if self.chunked and not self.finished or self.remaining not in (0,None):
+            raise ValueError('Update-Download unvollstaendig')
+        self.finished = True
+
+
+class HTTPSDownload:
+    def __init__(self, url, dns, now, maximum, sink):
+        self.dns_server, self.maximum, self.sink = dns, maximum, sink
+        self.redirects = 0
+        self.done = False
+        self.error = None
+        self.sock = self.query = None
+        self.count = 0
+        self._start(url, now)
+
+    def _start(self, url, now):
+        self.close()
+        self.host,self.path = url_parts(url)
+        self.started = self.progress_at = now
+        self.query = DNSQuery(self.host,self.dns_server,now)
+        self.phase = 'dns'
+        self.header = bytearray()
+        self.body = None
+        self.offset = 0
+
+    def close(self):
+        if self.query:self.query.close();self.query = None
+        if self.sock:self.sock.close();self.sock = None
+
+    def _tls(self):
+        import ssl
+        import sys
+        from tls_roots import CA_PEM
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(cadata=CA_PEM if sys.implementation.name=='micropython' else CA_PEM.decode())
+        self.sock = ctx.wrap_socket(self.sock, server_hostname=self.host, do_handshake_on_connect=False)
+        self.sock.setblocking(False)
+        self.request = ('GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: Pico-RC-Licht/1\r\n'
+                        'Accept: application/octet-stream\r\nAccept-Encoding: identity\r\n'
+                        'Connection: close\r\n\r\n' % (self.path,self.host)).encode()
+        self.phase = 'request'
+
+    def step(self, now):
+        if self.done:return True
+        try:
+            if ticks_diff(now,self.progress_at) > 15000 or ticks_diff(now,self.started) > 120000:
+                raise OSError('Update-Download: Zeitlimit erreicht')
+            if self.phase=='dns':
+                address = self.query.step(now)
+                if address:
+                    self.query = None
+                    self.sock=socket.socket();self.sock.setblocking(False)
+                    try:self.sock.connect((address,443))
+                    except OSError as exc:
+                        if exc.args[0] not in AGAIN:raise
+                    self.poll=select.poll();self.poll.register(self.sock,select.POLLOUT)
+                    self.phase='connect'
+                return False
+            if self.phase=='connect':
+                events=self.poll.poll(0)
+                if events:
+                    if events[0][1] & (select.POLLERR|select.POLLHUP):raise OSError('HTTPS-Verbindung fehlgeschlagen')
+                    self.poll.unregister(self.sock);self._tls()
+                return False
+            if self.phase=='request':
+                wrote=self.sock.write(self.request[self.offset:])
+                if wrote:
+                    self.offset+=wrote;self.progress_at=now
+                    if self.offset==len(self.request):self.phase='response';self.request=None
+                return False
+            data=self.sock.read(1024)
+            if data is None:return False
+            if not data:
+                if self.body is None:raise ValueError('HTTP-Antwort fehlt')
+                self.body.eof()
+            else:
+                self.progress_at=now
+                if self.body is None:
+                    self.header.extend(data)
+                    end=self.header.find(b'\r\n\r\n')
+                    if end<0:
+                        if len(self.header)>8192:raise ValueError('HTTP-Header zu gross')
+                        return False
+                    if end>8192:raise ValueError('HTTP-Header zu gross')
+                    lines=bytes(self.header[:end]).decode().split('\r\n')
+                    status=int(lines[0].split(' ')[1]);headers={}
+                    for line in lines[1:]:
+                        key,value=line.split(':',1);key=key.lower()
+                        if key in headers and key in ('content-length','transfer-encoding','location'):
+                            raise ValueError('Doppelter HTTP-Header')
+                        headers[key]=value.strip()
+                    if status in (301,302,303,307,308):
+                        self.redirects+=1
+                        if self.redirects>5:raise ValueError('Zu viele HTTPS-Weiterleitungen')
+                        location=headers.get('location','')
+                        if location.startswith('/'):location='https://'+self.host+location
+                        self._start(location,now);return False
+                    if status!=200:raise OSError('GitHub antwortet mit HTTP '+str(status))
+                    self.body=BodyDecoder(headers,self.maximum,self.sink)
+                    data=bytes(self.header[end+4:]);self.header=None
+                self.body.feed(data)
+            self.count=self.body.count
+            if self.body.finished:
+                self.done=True;self.close()
+            return self.done
+        except OSError as exc:
+            # CPython SSLWantRead/Write errors use 2/3; only TLS I/O has these.
+            if exc.args and (exc.args[0] in AGAIN or
+                    self.phase in ('request','response') and type(exc).__name__ in ('SSLWantReadError','SSLWantWriteError')):
+                return False
+            self.close();self.done=True;self.error=str(exc);return True
+        except (ValueError,TypeError,KeyError,IndexError,UnicodeError) as exc:
+            self.close();self.done=True;self.error=str(exc);return True
+"""Display presentation and keys. The radio remains the only lamp switch."""
+from machine import Pin
+from core import ticks_diff
+from lcd import LCD, rgb
+from buttons import Buttons, AutoSave
+from menu import Joystick, Menu, PAGES, display_value
+import pins
+
+BG = rgb(10, 20, 32)
+WHITE = rgb(240, 246, 255)
+MUTED = rgb(150, 173, 193)
+CYAN = rgb(0, 205, 235)
+AMBER = rgb(255, 195, 35)
+RED = rgb(255, 48, 48)
+GREEN = rgb(65, 230, 100)
+SELECT = rgb(22, 51, 68)
+
+
+def footer(lcd, state):
+    hint = 'Joystick:Seite  20s:Licht'
+    if not state['valid']:
+        hint = 'WARTE AUF EMPFANG'
+    if state.get('hazard_reason'):
+        hint = 'WARNBLINKER: ' + ('FAILSAFE' if state['hazard_reason'] == 'failsafe' else 'BREMSUNG')
+    elif state.get('demo_active'):
+        hint = 'VORFUEHRUNG: ' + state.get('demo_stage', '').upper()
+    elif state.get('startup_active'):
+        hint = 'STARTSHOW - ' + display_value('startup_duration_ms', state['config'])
+    elif state.get('police_active'):
+        hint = 'POLIZEI: ' + display_value('police_pattern', state['config'])
+    lcd.big_text(hint, (240 - len(hint) * 8) // 2, 210,
+                 MUTED if state['valid'] else RED)
+    note = 'Ungespeichert' if state.get('dirty') else 'Gespeichert'
+    if state.get('autosave_pending'):
+        note = 'Speichert...'
+    lcd.big_text(note, (240 - len(note) * 16) // 2, 222,
+                 AMBER if state.get('dirty') else MUTED, 2)
+
+
+def draw_menu(lcd, state, menu):
+    title, items = PAGES[menu.page]
+    lcd.big_text(title, 8, 8, WHITE, 2)
+    lcd.rect(180, 5, 54, 23, CYAN)
+    lcd.big_text('%d/%d' % (menu.page + 1, len(PAGES)), 186, 12, CYAN)
+    for row, (key, label, _) in enumerate(items):
+        y = 32 + row * 90
+        color = CYAN if row == 0 else AMBER
+        lcd.rect(6, y, 228, 86, color)
+        lcd.big_text(label, 14, y + 7, color, 2)
+        value = display_value(key, state['config']) if key else 'Vorbereitet'
+        lcd.big_text(value, 14, y + 30, WHITE, 4 if len(value) <= 6 else 3 if len(value) <= 8 else 2)
+        if key:
+            lcd.big_text('A + / B -' if row == 0 else 'X + / Y -', 150, y + 66, color)
+        else:
+            lcd.big_text('Polizei / Feuerwehr', 14, y + 66, MUTED)
+    footer(lcd, state)
+
+
+def fault(state):
+    # Operational errors outrank radio warnings. No inferred electrical faults.
+    if state.get('error'):
+        return state['error']
+    if state.get('demo_active'):
+        return None
+    if not state['valid']:
+        return ('SIGNAL VERLOREN' if state.get('ever_valid') else 'WARTE AUF ELRS',
+                'Kein gueltiges Signal',
+                'Dach 30% + TFL' if state.get('ever_valid') else 'Scheinwerfer AUS')
+    if any(v['position'] == 'invalid' for v in state['switches'].values()):
+        return ('SCHALTER UNGUELTIG', 'CH7 / CH9 pruefen', 'Betroffene Gruppe AUS')
+    return None
+
+
+def visible_fault(state, signal_dismissed=False):
+    # Dismissal is presentation only. Never change valid, armed or RC state.
+    if signal_dismissed and not state.get('error') and not state['valid']:
+        return None
+    return fault(state)
+
+
+def text_lines(text, width=14):
+    """Wrap the 16-pixel text to the 240-pixel display width."""
+    lines = []
+    for word in text.split():
+        if lines and len(lines[-1]) + len(word) + 1 <= width:
+            lines[-1] += ' ' + word
+        else:
+            while len(word) > width:
+                lines.append(word[:width])
+                word = word[width:]
+            if word:
+                lines.append(word)
+    return lines
+
+
+def draw(lcd, state, menu=None):
+    lcd.fill(BG)
+    if state.get('maintenance'):
+        lcd.big_text('SOFTWARE', 8, 12, CYAN, 3)
+        lcd.big_text('Teststart' if state.get('update_trial') else 'Update laeuft', 8, 70, WHITE, 2)
+        lcd.big_text('Lampen AUS', 8, 108, AMBER, 2)
+        progress = (state.get('updates') or {}).get('progress')
+        lcd.big_text(('%d %%' % progress) if progress is not None else 'Bitte warten', 8, 176, MUTED, 2)
+        return
+    error = visible_fault(state, state.get('signal_dismissed', False))
+    if error:
+        heading = text_lines(error[0])[:2]
+        lcd.fill_rect(0, 0, 240, 12 + len(heading) * 20, RED)
+        for i, line in enumerate(heading):
+            lcd.big_text(line, 8, 8 + i * 20, WHITE, 2)
+        lcd.line(120, 60, 96, 98, RED)
+        lcd.line(96, 98, 144, 98, RED)
+        lcd.line(144, 98, 120, 60, RED)
+        lcd.big_text('!', 112, 76, WHITE, 2)
+        details, hint = {
+            'WARTE AUF ELRS': (('Kein Signal', 'Scheinwerfer', 'AUS'),
+                              ('Joystick', 'bewegen: Menue')),
+            'SIGNAL VERLOREN': (('Dach 30% + TFL', 'Warnblinker AN', 'Frontlicht AUS'),
+                                ('Joystick', 'bewegen: Menue')),
+            'SCHALTER UNGUELTIG': (('CH7 / CH9', 'pruefen', 'Gruppe AUS'),
+                                   ('Sender pruefen',)),
+            'SPEICHERFEHLER': (('Werte NICHT', 'gespeichert'),
+                               ('B+Y halten:', 'neu speichern')),
+            'KONFIGURATION': (('Standardwerte', 'geladen'),
+                              ('Werte pruefen', 'B+Y speichern')),
+            'WLAN-FEHLER': (('Hotspot nicht', 'verfuegbar'),
+                            ('Neustart', 'erforderlich')),
+            'WEB-FEHLER': (('Webseite nicht', 'verfuegbar'),
+                           ('Neustart', 'erforderlich')),
+            'PROGRAMMFEHLER': (('Steuerung', 'angehalten', 'Lampen AUS'),
+                               ('Neustart', 'erforderlich')),
+        }.get(error[0], (text_lines(error[1])[:3], ('Details im Web',)))
+        for i, line in enumerate(details):
+            lcd.big_text(line, 8, 112 + i * 22, WHITE, 2)
+        for i, line in enumerate(hint):
+            lcd.big_text(line, 8, 194 + i * 22, MUTED, 2)
+        return
+    if menu is not None and menu.page:
+        draw_menu(lcd, state, menu)
+        return
+    lcd.big_text('VORSCHAU' if state.get('preview') else 'LICHT', 8, 8, WHITE, 2)
+    if not state.get('preview'):
+        lcd.big_text('1/%d' % len(PAGES), 112, 12, MUTED)
+    lcd.big_text('ELRS', 168, 8, GREEN if state['valid'] else RED, 2)
+    for name, key, title, color, y, keys in (
+            ('front', 'front_max', 'FRONT', CYAN, 32, 'A+/B-'),
+            ('roof', 'roof_max', 'DACH', AMBER, 122, 'X+/Y-')):
+        lcd.rect(6, y, 228, 86, color)
+        lcd.big_text(title, 14, y + 8, color, 2)
+        switch = state['switches'][name]
+        labels = ({'off': '0 AUS', 'daylight': '1 TFL', 'on': '2 EIN'} if name == 'front'
+                  else {'off': '0 AUS', 'low': '1 30%', 'on': '2 100%'})
+        label = ('NOT30%' if name == 'roof' else 'NOTTFL') if switch.get('fallback') else labels.get(
+            switch['position'], 'FEHLER' if switch['position'] == 'invalid' else 'AUS')
+        lcd.big_text(label, 226 - len(label) * 16, y + 8, color, 2)
+        value = state['config'][key]
+        lcd.big_text('%d%%' % value, 14, y + 30, WHITE, 4)
+        lcd.big_text(keys, 150, y + 42, color, 2)
+        lcd.rect(14, y + 70, 212, 8, MUTED)
+        lcd.fill_rect(15, y + 71, value * 210 // 100, 6, color)
+    footer(lcd, state)
+
+
+class Panel:
+    IDLE_MS = 20000
+
+    def __init__(self):
+        self.lcd = LCD()
+        self.keys = [Pin(p, Pin.IN, Pin.PULL_UP) for p in pins.KEYS]
+        self.joystick = [Pin(p, Pin.IN, Pin.PULL_UP) for p in pins.JOYSTICK[:4]]
+        self.navigation = Joystick()
+        self.menu = Menu()
+        self.buttons = Buttons()
+        self.autosave = AutoSave()
+        self.last_draw = None
+        self.signature = None
+        self.had_fault = None
+        self.signal_dismissed = False
+        self.last_input = None
+        self.input_state = (False,) * 8
+        self.input_blocked = False
+
+    def step(self, now, state, preview, save, save_display):
+        if state.get('maintenance'):
+            self.buttons = Buttons()
+            self.navigation = Joystick()
+            signature = ('maintenance', state.get('update_trial'), (state.get('updates') or {}).get('progress'))
+            if self.lcd.row >= 240 and signature != self.signature:
+                draw(self.lcd, state, self.menu)
+                self.lcd.start()
+                self.signature = signature
+            self.lcd.flush_step()
+            return
+        pressed = [not key.value() for key in self.keys]
+        stick = [not key.value() for key in self.joystick[:4]]
+        inputs = tuple(pressed + stick)
+        if self.last_input is None or any(inputs) or inputs != self.input_state:
+            self.last_input = now
+        self.input_state = inputs
+        if state['valid']:
+            if self.signal_dismissed:
+                self.menu.home()
+                self.buttons = Buttons()
+                self.navigation = Joystick()
+                self.last_input = now
+            self.signal_dismissed = False
+        has_fault = visible_fault(state, self.signal_dismissed) is not None
+        if has_fault != self.had_fault:
+            self.menu.home()
+            self.buttons = Buttons()
+            self.navigation = Joystick()
+            self.had_fault = has_fault
+            self.last_input = now
+        # Never let a held +/- key carry over to another page. Mixed joystick
+        # and key inputs are ignored until every contact has been released.
+        if any(pressed) and any(stick):
+            self.input_blocked = True
+        if self.input_blocked:
+            self.buttons = Buttons()
+            self.navigation = Joystick()
+            action = event = None
+            if not any(inputs):
+                self.input_blocked = False
+        else:
+            action = self.buttons.step(pressed, now)
+            event = self.navigation.step(stick, now)
+        if event and not any(pressed) and has_fault and not state.get('error') and not state['valid']:
+            self.signal_dismissed = True
+            self.menu.home()
+            self.buttons = Buttons()
+            self.navigation = Joystick()
+            self.had_fault = has_fault = False
+            action = event = None  # Acknowledge only; require release before navigation.
+        if event and not has_fault and not any(pressed):
+            self.menu.handle(event)
+            self.buttons = Buttons()
+            action = None
+        if action:
+            if action[0] == 'save':
+                try:
+                    save(dict(state['config']))
+                    self.autosave = AutoSave()
+                except OSError:
+                    pass
+            elif not has_fault and not any(stick):
+                changes = self.menu.adjust(action[0], action[1], state['config'])
+                if changes:
+                    preview(changes)
+                    for key, value in changes.items():
+                        self.autosave.changed(key, value, now)
+        try:
+            self.autosave.step(now, any(inputs), state['config'], save_display)
+        except OSError:
+            pass
+        if (not has_fault and self.menu.page and not any(inputs)
+                and ticks_diff(now, self.last_input) >= self.IDLE_MS):
+            self.menu.home()
+            self.buttons = Buttons()
+            self.navigation = Joystick()
+            self.last_input = now
+        signature = (tuple(state['config'].values()), self.menu.signature(),
+                     str(state['switches']), fault(state), self.signal_dismissed,
+                     state.get('dirty'), self.autosave.at is not None,
+                     state.get('hazard_reason'), state.get('startup_active'), state.get('police_active'))
+        if self.lcd.row >= 240 and signature != self.signature and (
+                self.last_draw is None or ticks_diff(now, self.last_draw) >= 200):
+            view = dict(state)
+            view['autosave_pending'] = self.autosave.at is not None
+            view['signal_dismissed'] = self.signal_dismissed
+            draw(self.lcd, view, self.menu)
+            self.lcd.start()
+            self.signature, self.last_draw = signature, now
+        self.lcd.flush_step()
+
+    def fatal(self):
+        draw(self.lcd, {'error': ('PROGRAMMFEHLER', 'Steuerung angehalten', 'Scheinwerfer AUS')})
+        self.lcd.start()
+        for _ in range(15):
+            self.lcd.flush_step()
+"""Directly stacked Waveshare Pico-LCD-1.3. Rewire BEFORE installation."""
+ROOF = 22
+FRONT = 28
+STRIPS = ((0, 37), (4, 41), (1, 25))  # front 6+25+6, lower rear 6+29+6, upper rear 8+9+8
+UART_ID, RX, TX = 1, 27, 26
+RECEIVER = 'RadioMaster RP1'
+CRSF_BAUD = 420000  # RP1 and RP2 both use uninverted CRSF, 8N1.
+LCD_SCK, LCD_MOSI, LCD_CS, LCD_DC, LCD_RST, LCD_BL = 10, 11, 9, 8, 12, 13
+KEYS = (15, 17, 19, 21)  # A, B, X, Y
+JOYSTICK = (2, 18, 16, 20, 3)  # up, down, left, right, centre; active low
+
+def validate():
+    used = [ROOF, FRONT, RX, TX, LCD_SCK, LCD_MOSI, LCD_CS, LCD_DC, LCD_RST, LCD_BL]
+    used += list(KEYS) + list(JOYSTICK) + [p for p, _ in STRIPS]
+    if len(set(used)) != len(used):
+        raise ValueError('GPIO-Konflikt')
+"""AP-scoped captive DNS. Never impersonate DNS on the home network."""
+import socket
+import struct
+
+AP_IP = '192.168.4.1'
+
+
+def dns_answer(packet):
+    if len(packet) < 17 or len(packet) > 512:
+        return None
+    ident, flags, questions, answers, ns, ar = struct.unpack('!6H', packet[:12])
+    if flags & 0x8000 or flags & 0x7800 or questions != 1 or answers or ns:
+        return None
+    offset = 12
+    while True:
+        if offset >= len(packet):return None
+        count = packet[offset];offset += 1
+        if count == 0:break
+        if count > 63 or offset + count > len(packet):return None
+        offset += count
+    if offset + 4 > len(packet):return None
+    kind, cls = struct.unpack('!2H', packet[offset:offset+4])
+    question = packet[12:offset+4]
+    answer = b''
+    if kind == 1 and cls == 1:
+        answer = b'\xc0\x0c' + struct.pack('!HHIH', 1, 1, 0, 4) + bytes((192,168,4,1))
+    return struct.pack('!6H', ident, 0x8000 | 0x0400 | (flags & 0x0100), 1,
+                       1 if answer else 0, 0, 0) + question + answer
+
+
+class CaptiveDNS:
+    def __init__(self):
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind((AP_IP, 53))
+        self.socket.setblocking(False)
+
+    def step(self):
+        try:
+            packet, peer = self.socket.recvfrom(513)
+            if not peer[0].startswith('192.168.4.'):
+                return
+            response = dns_answer(packet)
+            if response:
+                self.socket.sendto(response, peer)
+        except OSError:
+            pass
+# Public verification key; never put the private key here.
+PUBLIC_KEY = {'id': '62709902dc4986c5', 'modulus': 'efe8af79e7abd1a68e524b424596ae08b82be7671b94797be81186b5b274fef6781c099658e7fd38be748e6a48066c5947802b91cdf2abbf2f74ff6b47d6a745413bd75eba115d6c3f99e4d321f8228ec665ad1eb3988709bcb04e3b6ffbbd1fdf5febd4be177b9069f723f80b3a786e8f20df15c76def30be953afd677ded60d6f0a717e86f0841d0e474f90daddcfd83820eb4e3a733119cf4002190eda557c8ef09ff1f20bdec51b0b3ee7d98a69d00cac0dd933dab213e0971537837d45e08c5d764775caec28a9113b3c859b8d1cbe2de2259de935fd223cf4e0e59c7a27e218ae920cd334fc63690e85816142ac7b965b913d4711630249a4d8febe149'}
+"""Strict RSASSA-PKCS1-v1_5 SHA-256 verification (RFC 8017), public key only.
+
+The signature covers exact UTF-8 manifest bytes, not a JSON reserialization.
+No downloaded key, digest or GitHub account token can grant signing authority.
+"""
+import binascii
+import hashlib
+import json
+import update_boot
+from firmware_meta import TARGET, REPOSITORY
+
+ALGORITHM = 'rsa2048-sha256'
+DIGEST_INFO = binascii.unhexlify('3031300d060960864801650304020105000420')
+
+
+def hex_digest(value):
+    return binascii.hexlify(hashlib.sha256(value).digest()).decode()
+
+
+def verify_signature(payload, signature, modulus):
+    if (not isinstance(signature, str) or len(signature) != 512 or
+            any(c not in '0123456789abcdef' for c in signature) or
+            not isinstance(modulus, str) or len(modulus) != 512):
+        raise ValueError('Ungueltige Update-Signatur')
+    number, n = int(signature, 16), int(modulus, 16)
+    if n < (1 << 2047) or n >= (1 << 2048) or not 0 < number < n:
+        raise ValueError('Ungueltige Update-Signatur')
+    decoded = binascii.unhexlify('%0512x' % pow(number, 65537, n))
+    digest = DIGEST_INFO + hashlib.sha256(payload).digest()
+    expected = b'\x00\x01' + b'\xff' * (256 - len(digest) - 3) + b'\x00' + digest
+    difference = 0
+    for a, b in zip(decoded, expected):
+        difference |= a ^ b
+    if difference:
+        raise ValueError('Echtheitspruefung fehlgeschlagen: Update nicht signiert oder veraendert')
+
+
+def verify_envelope(raw, public_key, hardware, current_build):
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) > 16384:
+        raise ValueError('Updatebeschreibung zu gross')
+    try:
+        envelope = json.loads(raw)
+        if (set(envelope) != {'algorithm', 'key_id', 'payload', 'signature'} or
+                envelope['algorithm'] != ALGORITHM or envelope['key_id'] != public_key['id'] or
+                not isinstance(envelope['payload'], str) or len(envelope['payload']) > 12000):
+            raise ValueError('Unbekannte Update-Signatur')
+        payload = binascii.a2b_base64(envelope['payload'])
+        verify_signature(payload, envelope['signature'], public_key['modulus'])
+        data = json.loads(payload)
+        if set(data) != {'schema', 'repository', 'release', 'build', 'target', 'min_runtime',
+                         'files', 'package_size', 'package_sha256', 'notes'}:
+            raise ValueError('Unvollstaendige Updatebeschreibung')
+        if type(data['schema']) is not int or data['schema'] != 1 or data['repository'] != REPOSITORY:
+            raise ValueError('Updatequelle nicht kompatibel')
+        if (data['target'] != TARGET or hardware.get('target') != TARGET or
+                hardware.get('platform') != 'rp2' or
+                'Pico 2 W' not in hardware.get('machine', '') or
+                'RP2350' not in hardware.get('machine', '')):
+            raise ValueError('Firmware passt nicht zu diesem Pico und Anschlussplan')
+        minimum = data['min_runtime']
+        if (not isinstance(minimum, list) or len(minimum) != 3 or
+                any(type(v) is not int or not 0 <= v < 1000 for v in minimum) or
+                tuple(hardware['runtime']) < tuple(minimum)):
+            raise ValueError('MicroPython-Version ist fuer dieses Update zu alt')
+        if type(data['build']) is not int or not current_build < data['build'] <= 9999999999:
+            raise ValueError('Keine neuere freigegebene Version')
+        manifest = update_boot.validate_manifest({'release': data['release'], 'files': data['files']})
+        # Additional mutable secrets/metadata must never be supplied by a release.
+        denied = {'wifi_profiles.py', 'admin_key.py'}
+        if any(f['name'] in denied for f in manifest['files']):
+            raise ValueError('Geschuetzte Datei im Update')
+        if (type(data['package_size']) is not int or
+                data['package_size'] != sum(f['size'] for f in manifest['files']) or
+                not isinstance(data['package_sha256'], str) or len(data['package_sha256']) != 64 or
+                any(c not in '0123456789abcdef' for c in data['package_sha256']) or
+                not isinstance(data['notes'], str) or len(data['notes']) > 2000):
+            raise ValueError('Updatepaket ungueltig')
+        return data
+    except (TypeError, KeyError, UnicodeError, IndexError):
+        raise ValueError('Ungueltige Updatebeschreibung')
+"""Authenticated configuration and staged application updates; no remote REPL."""
+import os
+import json
+import hashlib
+import binascii
+import gc
+from core import ticks_diff, percent
+import update_boot as recovery
+
+
+def hexdigest(data):
+    return binascii.hexlify(hashlib.sha256(data).digest()).decode()
+
+
+def mac(key, message):
+    if len(key) > 64:
+        key = hashlib.sha256(key).digest()
+    key = key + b'\0' * (64 - len(key))
+    inner = hashlib.sha256(bytes(b ^ 0x36 for b in key) + message).digest()
+    return hexdigest(bytes(b ^ 0x5c for b in key) + inner)
+
+
+def equal(a, b):
+    if not isinstance(a, str) or len(a) != len(b):
+        return False
+    diff = 0
+    for x, y in zip(a, b):
+        diff |= ord(x) ^ ord(y)
+    return diff == 0
+
+
+def revision(config):
+    return hexdigest(json.dumps(sorted(config.items())).encode())
+
+
+class Remote:
+    def __init__(self, status, save, preview, device_id, now, demo=None, busy=None):
+        self.get_status, self.save, self.preview = status, save, preview
+        self.demo = demo
+        self.external_busy = busy
+        self.device_id = device_id
+        self.started = now
+        self.key = None
+        try:
+            data = recovery.read_json(recovery.active_path('admin_key.json'))
+            key = data['key']
+            if len(key) == 64 and all(c in '0123456789abcdef' for c in key):
+                self.key = binascii.unhexlify(key)
+        except (OSError, ValueError, TypeError, KeyError):
+            pass
+        self.nonce = self.new_nonce()
+        self.manifest = None
+        self.received = {}
+        self.verified = set()
+        self.touched = now
+        self.restart_at = None
+        self.note = ''
+        self.response_nonce = None
+
+    def new_nonce(self):
+        return binascii.hexlify(os.urandom(24)).decode()
+
+    @property
+    def maintenance(self):
+        return (self.manifest is not None or recovery.trial or self.restart_at is not None or
+                bool(self.external_busy and self.external_busy()))
+
+    def info(self):
+        state = recovery.state()
+        release = state['manifest']['release'] if state.get('phase') == 'trial' else state.get('release', state.get('previous', recovery.BASE_RELEASE))
+        return {'protocol': recovery.PROTOCOL, 'device_id': self.device_id,
+                'release': release, 'trial': recovery.trial,
+                'maintenance': self.maintenance, 'ready': self.key is not None,
+                'received': self.received, 'note': self.note,
+                'rolled_back': state.get('rolled_back')}
+
+    def authenticate(self, method, path, body, headers):
+        nonce = headers.get('x-admin-nonce')
+        if self.key is None or not equal(nonce, self.nonce):
+            return False
+        signed = (nonce + '\n' + method + '\n' + path + '\n' + hexdigest(body)).encode()
+        if not equal(headers.get('x-admin-mac'), mac(self.key, signed)):
+            return False
+        self.nonce = self.new_nonce()  # Single use, including rejected authenticated requests.
+        return True
+
+    def stationary(self, status):
+        return (not status['valid'] or
+                abs(percent(status['channels'][0], status['config']['brake_center'])) <=
+                status['config']['kitt_deadband'])
+
+    def cancel(self):
+        if self.restart_at is not None or recovery.trial:
+            raise ValueError('Neustart oder Teststart laeuft')
+        self.manifest = None
+        self.received = {}
+        self.verified = set()
+        self.note = 'Uebertragung abgebrochen; bisherige Software aktiv'
+
+    def step(self, now):
+        if self.restart_at is not None and ticks_diff(now, self.restart_at) >= 500:
+            import machine
+            machine.reset()
+        if self.manifest is not None and self.restart_at is None:
+            if ticks_diff(now, self.touched) > 45000 or not self.stationary(self.get_status()):
+                self.cancel()
+
+    def envelope(self, code, result):
+        payload = json.dumps(result)
+        signed = (self.response_nonce + '\n' + code.split()[0] + '\n' + hexdigest(payload.encode())).encode()
+        return {'payload': payload, 'mac': mac(self.key, signed)}
+
+    def handle(self, method, path, body, headers, now):
+        self.response_nonce = None
+        if method == 'GET' and path == '/admin/challenge':
+            return '200 OK', {'protocol': recovery.PROTOCOL, 'device_id': self.device_id,
+                              'nonce': self.nonce, 'ready': self.key is not None}
+        if not self.authenticate(method, path, body, headers):
+            return '403 Forbidden', {'error': 'Wartungsschluessel erforderlich'}
+        self.response_nonce = headers.get('x-admin-nonce')
+        try:
+            data = json.loads(body.decode()) if body else {}
+            if not isinstance(data, dict):
+                raise ValueError('JSON-Objekt erforderlich')
+            status = self.get_status()
+            if method == 'GET' and path == '/admin/status':
+                result = dict(status)
+                result['admin'] = self.info()
+                result['revision'] = revision(status['config'])
+                return '200 OK', result
+            if method != 'POST':
+                return '404 Not Found', {'error': 'Nicht gefunden'}
+            if path in ('/admin/config', '/admin/brightness'):
+                if self.maintenance:
+                    raise ValueError('Wartung laeuft')
+                if data.get('revision') != revision(status['config']):
+                    return '409 Conflict', {'error': 'Werte inzwischen geaendert; neu lesen'}
+                if path == '/admin/config' and status['dirty'] and not data.get('include_preview', False):
+                    return '409 Conflict', {'error': 'Ungespeicherte Vorschau vorhanden'}
+                changes = data.get('changes')
+                if not isinstance(changes, dict) or not changes:
+                    raise ValueError('Keine Aenderungen')
+                (self.save if path == '/admin/config' else self.preview)(changes)
+            elif path == '/admin/light-demo':
+                if self.demo is None or set(data) != {'action'} or data['action'] not in ('start', 'stop'):
+                    raise ValueError('Ungueltige Lichtvorfuehrung')
+                if data['action'] == 'start' and (self.maintenance or status['valid'] or
+                        status.get('ever_valid') or status.get('error') or status.get('display_failed')):
+                    raise ValueError('Vorfuehrung nur nach Neustart mit ausgeschaltetem Sender ohne Wartung')
+                self.demo(data['action'])
+            elif path == '/admin/wifi':
+                if self.maintenance or not self.stationary(status):
+                    raise ValueError('WLAN-Einrichtung nur im Stillstand ohne Wartung')
+                if status['dirty']:
+                    raise ValueError('Zuerst vorhandene Einstellungen speichern')
+                from wifi import decrypt_config, merge_legacy
+                config = decrypt_config(data, self.key, self.device_id)
+                target = recovery.active_path('wifi.json')
+                if recovery.exists(target):
+                    previous = recovery.read_json(target)
+                    config = merge_legacy(previous, config)
+                    recovery.write_json(recovery.active_path('wifi.previous.json'), previous)
+                recovery.write_json(target, config)
+                self.restart_at = now
+                self.note = 'WLAN gespeichert; Neustart, Pico-Hotspot bleibt erreichbar'
+            elif path == '/admin/begin':
+                if self.maintenance or not self.stationary(status):
+                    raise ValueError('Update nur ohne Gas/Bremse und ohne laufende Wartung')
+                if status['dirty']:
+                    raise ValueError('Zuerst vorhandene Einstellungen speichern')
+                manifest = recovery.validate_manifest(data)
+                stats = os.statvfs(recovery.ROOT)
+                needed = sum(e['size'] for e in manifest['files']) * 2 + 131072
+                if stats[1] * stats[4] < needed:
+                    raise ValueError('Zu wenig Speicher fuer Update und Sicherung')
+                recovery.mkdir(recovery.BASE)
+                recovery.clean_dir(recovery.BASE + '/stage')
+                self.manifest = manifest
+                self.received = {e['name']: 0 for e in manifest['files']}
+                self.verified = set()
+                self.touched = now
+                self.note = 'Software wird uebertragen'
+            elif path == '/admin/chunk':
+                if self.manifest is None or self.restart_at is not None:
+                    raise ValueError('Kein offenes Update')
+                if not self.stationary(status):
+                    self.cancel()
+                    raise ValueError('Gas/Bremse: Update abgebrochen')
+                name, offset, encoded = data.get('name'), data.get('offset'), data.get('data')
+                if (name not in self.received or type(offset) is not int or offset < 0 or
+                        not isinstance(encoded, str) or not 2 <= len(encoded) <= 1024 or len(encoded) % 2):
+                    raise ValueError('Ungueltiger Dateiblock')
+                content = binascii.unhexlify(encoded)
+                entry = next(e for e in self.manifest['files'] if e['name'] == name)
+                if offset + len(content) > entry['size']:
+                    raise ValueError('Block groesser als Datei')
+                target = recovery.BASE + '/stage/' + name
+                if offset < self.received[name]:
+                    with open(target, 'rb') as f:
+                        f.seek(offset)
+                        if f.read(len(content)) != content or offset + len(content) > self.received[name]:
+                            raise ValueError('Widerspruechlicher wiederholter Block')
+                else:
+                    if offset != self.received[name]:
+                        raise ValueError('Falsche Blockreihenfolge')
+                    with open(target, 'wb' if offset == 0 else 'ab') as f:
+                        f.write(content)
+                    self.received[name] += len(content)
+                if self.received[name] == entry['size'] and name not in self.verified:
+                    if recovery.digest_file(target) != entry['sha256']:
+                        raise ValueError('Datei-Pruefsumme stimmt nicht')
+                    if name.endswith('.py'):
+                        with open(target) as f:
+                            code = compile(f.read(), name, 'exec')
+                        del code
+                        gc.collect()
+                    self.verified.add(name)
+                self.touched = now
+            elif path == '/admin/commit':
+                if self.manifest is None or self.restart_at is not None or not self.stationary(status):
+                    raise ValueError('Kein aktivierbares Update')
+                if self.verified != set(self.received):
+                    raise ValueError('Update noch nicht vollstaendig geprueft')
+                import machine
+                feed = machine.WDT(timeout=2000).feed
+                recovery.clean_dir(recovery.BASE + '/backup')
+                backup = {}
+                for name in list(self.received) + ['config.json']:
+                    source = recovery.active_path(name)
+                    if recovery.exists(source):
+                        recovery.copy_file(source, recovery.BASE + '/backup/' + name, feed)
+                        backup[name] = recovery.digest_file(recovery.BASE + '/backup/' + name, feed)
+                    else:
+                        backup[name] = None
+                recovery.write_json(recovery.STATE, {'phase': 'pending', 'manifest': self.manifest,
+                    'backup': backup, 'previous': self.info()['release']})
+                self.restart_at = now
+                self.note = 'Neustart mit neuer Software'
+            elif path == '/admin/cancel':
+                self.cancel()
+            elif path == '/admin/confirm':
+                if (status.get('error') or status.get('display_failed') or
+                        ticks_diff(now, self.started) < 3000):
+                    raise ValueError('Neustart noch nicht fehlerfrei geprueft')
+                if not recovery.trial or data.get('release') != self.info()['release']:
+                    raise ValueError('Kein passender Teststart')
+                self.save({})  # Persist newly migrated defaults before accepting this version.
+                recovery.confirm(data.get('release'))
+                self.note = 'Neue Version bestaetigt'
+            else:
+                return '404 Not Found', {'error': 'Nicht gefunden'}
+            return '200 OK', {'ok': True}
+        except (ValueError, TypeError, KeyError, SyntaxError) as exc:
+            return '400 Bad Request', {'error': str(exc)}
+        except MemoryError:
+            gc.collect()
+            if self.restart_at is None and not recovery.trial:
+                self.cancel()
+            return '503 Service Unavailable', {'error': 'Zu wenig Arbeitsspeicher; Uebertragung abgebrochen'}
+        except ImportError:
+            return '503 Service Unavailable', {'error': 'Erforderliches Softwaremodul fehlt; nichts bestaetigt'}
+        except OSError:
+            return '500 Internal Server Error', {'error': 'Speicherzugriff fehlgeschlagen; Update nicht bestaetigt'}
+import json
+import os
+
+# name: (default, minimum, maximum); all values are integers.
+SCHEMA = {
+    'roof_max': (25, 0, 100), 'front_max': (25, 0, 100),
+    'blink_period': (500, 300, 2000), 'steer_threshold': (50, 1, 99),
+    'hazard_after_ms': (500, 0, 5000), 'emergency_window_ms': (600, 100, 2000),
+    'emergency_gas_threshold': (30, 5, 90), 'emergency_brake_threshold': (90, 50, 100),
+    'startup_show': (1, 0, 1), 'startup_duration_ms': (7500, 500, 30000),
+    'police_pattern': (0, 0, 1), 'police_period': (1000, 600, 2000),
+    'daylight_boost': (1, 0, 1), 'indicator_level': (255, 0, 255),
+    'indicator_tone': (60, 0, 100),
+    'upper_reverse_0': (0, 0, 1), 'upper_reverse_1': (0, 0, 1),
+    'steer_reverse': (0, 0, 1), 'white_level': (100, 0, 255),
+    'rear_tail_level': (51, 0, 255),
+    'front_reversed': (1, 0, 1),
+    'kitt_period': (1800, 400, 6000), 'kitt_level': (140, 0, 255),
+    'kitt_wait_ms': (2000, 0, 10000),
+    'kitt_deadband': (5, 0, 20), 'kitt_in_off': (1, 0, 1),
+    'reverse_0': (0, 0, 1), 'reverse_1': (0, 0, 1),
+    'reverse_2': (0, 0, 1), 'reverse_3': (0, 0, 1),
+    'brake_center': (992, 800, 1200), 'brake_direction': (-1, -1, 1),
+    'brake_threshold': (10, 1, 90), 'brake_hysteresis': (3, 0, 20),
+    'brake_level': (200, 0, 255), 'brake_full_pct': (60, 5, 100),
+}
+
+
+def validate(data):
+    if not isinstance(data, dict) or set(data) != set(SCHEMA):
+        raise ValueError('Alle Konfigurationsfelder sind erforderlich.')
+    result = {}
+    for key, (_, low, high) in SCHEMA.items():
+        value = data[key]
+        if type(value) is not int or not low <= value <= high:
+            raise ValueError('Ungueltiger Wert: ' + key)
+        result[key] = value
+    if result['brake_direction'] not in (-1, 1):
+        raise ValueError('Bremsrichtung muss -1 oder 1 sein.')
+    if result['brake_hysteresis'] >= result['brake_threshold']:
+        raise ValueError('Hysterese muss kleiner als Bremsschwelle sein.')
+    if result['brake_full_pct'] <= result['brake_threshold']:
+        raise ValueError('Maximale Bremshelligkeit muss oberhalb der Bremsschwelle liegen.')
+    return result
+
+
+LOAD_ERROR = False
+
+
+def migrate(data):
+    """Accept the previous complete schema, preserving every existing choice."""
+    if not isinstance(data, dict):
+        raise ValueError('Konfiguration muss ein Objekt sein.')
+    new = dict(data)
+    # Older users may already have a brake threshold above the new default.
+    # Keep their threshold; choose the next five-percent full-brightness step.
+    if 'brake_full_pct' not in new:
+        threshold = new.get('brake_threshold')
+        new['brake_full_pct'] = max(60, (threshold // 5 + 1) * 5) if type(threshold) is int else 60
+    # Preserve the previous coupled direction choices as initial upper values.
+    for index in range(2):
+        key = 'upper_reverse_' + str(index)
+        if key not in new:
+            new[key] = new.get('reverse_' + str(index + 2), SCHEMA[key][0])
+    for key in ('police_pattern', 'police_period', 'startup_duration_ms', 'kitt_wait_ms', 'front_reversed', 'kitt_period', 'kitt_level', 'kitt_deadband', 'kitt_in_off',
+                'rear_tail_level', 'hazard_after_ms', 'emergency_window_ms',
+                'emergency_gas_threshold', 'emergency_brake_threshold', 'startup_show',
+                'daylight_boost', 'indicator_level', 'indicator_tone'):
+        if key not in new:
+            new[key] = SCHEMA[key][0]
+    return validate(new)
+
+def load():
+    global LOAD_ERROR
+    LOAD_ERROR = False
+    try:
+        with open('config.json') as f:
+            return migrate(json.load(f))
+    except (OSError, ValueError, TypeError):
+        LOAD_ERROR = True
+        return {key: rule[0] for key, rule in SCHEMA.items()}
+
+
+def save(config):
+    config = validate(config)
+    with open('config.tmp', 'w') as f:
+        json.dump(config, f)
+        f.flush()
+    os.sync()
+    os.rename('config.tmp', 'config.json')  # Atomic replace on Pico LittleFS.
+    os.sync()
+# Selected public root certificates from certifi/Mozilla (MPL-2.0).
+# TLS validation remains REQUIRED; a bad clock or certificate fails closed.
+CA_PEM = b'-----BEGIN CERTIFICATE-----\nMIIDjjCCAnagAwIBAgIQAzrx5qcRqaC7KGSxHQn65TANBgkqhkiG9w0BAQsFADBh\nMQswCQYDVQQGEwJVUzEVMBMGA1UEChMMRGlnaUNlcnQgSW5jMRkwFwYDVQQLExB3\nd3cuZGlnaWNlcnQuY29tMSAwHgYDVQQDExdEaWdpQ2VydCBHbG9iYWwgUm9vdCBH\nMjAeFw0xMzA4MDExMjAwMDBaFw0zODAxMTUxMjAwMDBaMGExCzAJBgNVBAYTAlVT\nMRUwEwYDVQQKEwxEaWdpQ2VydCBJbmMxGTAXBgNVBAsTEHd3dy5kaWdpY2VydC5j\nb20xIDAeBgNVBAMTF0RpZ2lDZXJ0IEdsb2JhbCBSb290IEcyMIIBIjANBgkqhkiG\n9w0BAQEFAAOCAQ8AMIIBCgKCAQEAuzfNNNx7a8myaJCtSnX/RrohCgiN9RlUyfuI\n2/Ou8jqJkTx65qsGGmvPrC3oXgkkRLpimn7Wo6h+4FR1IAWsULecYxpsMNzaHxmx\n1x7e/dfgy5SDN67sH0NO3Xss0r0upS/kqbitOtSZpLYl6ZtrAGCSYP9PIUkY92eQ\nq2EGnI/yuum06ZIya7XzV+hdG82MHauVBJVJ8zUtluNJbd134/tJS7SsVQepj5Wz\ntCO7TG1F8PapspUwtP1MVYwnSlcUfIKdzXOS0xZKBgyMUNGPHgm+F6HmIcr9g+UQ\nvIOlCsRnKPZzFBQ9RnbDhxSJITRNrw9FDKZJobq7nMWxM4MphQIDAQABo0IwQDAP\nBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBhjAdBgNVHQ4EFgQUTiJUIBiV\n5uNu5g/6+rkS7QYXjzkwDQYJKoZIhvcNAQELBQADggEBAGBnKJRvDkhj6zHd6mcY\n1Yl9PMWLSn/pvtsrF9+wX3N3KjITOYFnQoQj8kVnNeyIv/iPsGEMNKSuIEyExtv4\nNeF22d+mQrvHRAiGfzZ0JFrabA0UWTW98kndth/Jsw1HKj2ZL7tcu7XUIOGZX1NG\nFdtom/DzMNU+MeKNhJ7jitralj41E6Vf8PlwUHBHQRFXGU7Aj64GxJUTFy8bJZ91\n8rGOmaFvE7FBcf6IKshPECBV1/MUReXgRPTqh5Uykw7+U0b6LJ3/iyK5S9kJRaTe\npLiaWN0bfVKfjllDiIGknibVb63dDcY3fe0Dkhvld1927jyNxF1WW6LZZm6zNTfl\nMrY=\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nMIIF3jCCA8agAwIBAgIQAf1tMPyjylGoG7xkDjUDLTANBgkqhkiG9w0BAQwFADCB\niDELMAkGA1UEBhMCVVMxEzARBgNVBAgTCk5ldyBKZXJzZXkxFDASBgNVBAcTC0pl\ncnNleSBDaXR5MR4wHAYDVQQKExVUaGUgVVNFUlRSVVNUIE5ldHdvcmsxLjAsBgNV\nBAMTJVVTRVJUcnVzdCBSU0EgQ2VydGlmaWNhdGlvbiBBdXRob3JpdHkwHhcNMTAw\nMjAxMDAwMDAwWhcNMzgwMTE4MjM1OTU5WjCBiDELMAkGA1UEBhMCVVMxEzARBgNV\nBAgTCk5ldyBKZXJzZXkxFDASBgNVBAcTC0plcnNleSBDaXR5MR4wHAYDVQQKExVU\naGUgVVNFUlRSVVNUIE5ldHdvcmsxLjAsBgNVBAMTJVVTRVJUcnVzdCBSU0EgQ2Vy\ndGlmaWNhdGlvbiBBdXRob3JpdHkwggIiMA0GCSqGSIb3DQEBAQUAA4ICDwAwggIK\nAoICAQCAEmUXNg7D2wiz0KxXDXbtzSfTTK1Qg2HiqiBNCS1kCdzOiZ/MPans9s/B\n3PHTsdZ7NygRK0faOca8Ohm0X6a9fZ2jY0K2dvKpOyuR+OJv0OwWIJAJPuLodMkY\ntJHUYmTbf6MG8YgYapAiPLz+E/CHFHv25B+O1ORRxhFnRghRy4YUVD+8M/5+bJz/\nFp0YvVGONaanZshyZ9shZrHUm3gDwFA66Mzw3LyeTP6vBZY1H1dat//O+T23LLb2\nVN3I5xI6Ta5MirdcmrS3ID3KfyI0rn47aGYBROcBTkZTmzNg95S+UzeQc0PzMsNT\n79uq/nROacdrjGCT3sTHDN/hMq7MkztReJVni+49Vv4M0GkPGw/zJSZrM233bkf6\nc0Plfg6lZrEpfDKEY1WJxA3Bk1QwGROs0303p+tdOmw1XNtB1xLaqUkL39iAigmT\nYo61Zs8liM2EuLE/pDkP2QKe6xJMlXzzawWpXhaDzLhn4ugTncxbgtNMs+1b/97l\nc6wjOy0AvzVVdAlJ2ElYGn+SNuZRkg7zJn0cTRe8yexDJtC/QV9AqURE9JnnV4ee\nUB9XVKg+/XRjL7FQZQnmWEIuQxpMtPAlR1n6BB6T1CZGSlCBst6+eLf8ZxXhyVeE\nHg9j1uliutZfVS7qXMYoCAQlObgOK6nyTJccBz8NUvXt7y+CDwIDAQABo0IwQDAd\nBgNVHQ4EFgQUU3m/WqorSs9UgOHYm8Cd8rIDZsswDgYDVR0PAQH/BAQDAgEGMA8G\nA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEMBQADggIBAFzUfA3P9wF9QZllDHPF\nUp/L+M+ZBn8b2kMVn54CVVeWFPFSPCeHlCjtHzoBN6J2/FNQwISbxmtOuowhT6KO\nVWKR82kV2LyI48SqC/3vqOlLVSoGIG1VeCkZ7l8wXEskEVX/JJpuXior7gtNn3/3\nATiUFJVDBwn7YKnuHKsSjKCaXqeYalltiz8I+8jRRa8YFWSQEg9zKC7F4iRO/Fjs\n8PRF/iKz6y+O0tlFYQXBl2+odnKPi4w2r78NBc5xjeambx9spnFixdjQg3IM8WcR\niQycE0xyNN+81XHfqnHd4blsjDwSXWXavVcStkNr/+XeTWYRUc+ZruwXtuhxkYze\nSf7dNXGiFSeUHM9h4ya7b6NnJSFd5t0dCy5oGzuCr+yDZ4XUmFF0sbmZgIn/f3gZ\nXHlKYC6SQK5MNyosycdiyA5d9zZbyuAlJQG03RoHnHcAP9Dc1ew91Pq7P8yF1m9/\nqS3fuQL39ZeatTXaw2ewh0qpKJ4jjv9cJ2vhsE/zB+4ALtRZh8tSQZXq9EfX7mRB\nVXyNWQKV3WKdwrnuWih0hKWbt5DHDAff9Yk2dDLWKMGwsAvgnEzDHNb842m1R0aB\nL6KCq9NjRHDEjf8tM7qtj3u1cIiuPhnPQCjY/MiQu12ZIvVS5ljFH4gxQ+6IHdfG\njjxDah2nGN59PRbxYvnKkKj9\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nMIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw\nTzELMAkGA1UEBhMCVVMxKTAnBgNVBAoTIEludGVybmV0IFNlY3VyaXR5IFJlc2Vh\ncmNoIEdyb3VwMRUwEwYDVQQDEwxJU1JHIFJvb3QgWDEwHhcNMTUwNjA0MTEwNDM4\nWhcNMzUwNjA0MTEwNDM4WjBPMQswCQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJu\nZXQgU2VjdXJpdHkgUmVzZWFyY2ggR3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBY\nMTCCAiIwDQYJKoZIhvcNAQEBBQADggIPADCCAgoCggIBAK3oJHP0FDfzm54rVygc\nh77ct984kIxuPOZXoHj3dcKi/vVqbvYATyjb3miGbESTtrFj/RQSa78f0uoxmyF+\n0TM8ukj13Xnfs7j/EvEhmkvBioZxaUpmZmyPfjxwv60pIgbz5MDmgK7iS4+3mX6U\nA5/TR5d8mUgjU+g4rk8Kb4Mu0UlXjIB0ttov0DiNewNwIRt18jA8+o+u3dpjq+sW\nT8KOEUt+zwvo/7V3LvSye0rgTBIlDHCNAymg4VMk7BPZ7hm/ELNKjD+Jo2FR3qyH\nB5T0Y3HsLuJvW5iB4YlcNHlsdu87kGJ55tukmi8mxdAQ4Q7e2RCOFvu396j3x+UC\nB5iPNgiV5+I3lg02dZ77DnKxHZu8A/lJBdiB3QW0KtZB6awBdpUKD9jf1b0SHzUv\nKBds0pjBqAlkd25HN7rOrFleaJ1/ctaJxQZBKT5ZPt0m9STJEadao0xAH0ahmbWn\nOlFuhjuefXKnEgV4We0+UXgVCwOPjdAvBbI+e0ocS3MFEvzG6uBQE3xDk3SzynTn\njh8BCNAw1FtxNrQHusEwMFxIt4I7mKZ9YIqioymCzLq9gwQbooMDQaHWBfEbwrbw\nqHyGO0aoSCqI3Haadr8faqU9GY/rOPNk3sgrDQoo//fb4hVC1CLQJ13hef4Y53CI\nrU7m2Ys6xt0nUW7/vGT1M0NPAgMBAAGjQjBAMA4GA1UdDwEB/wQEAwIBBjAPBgNV\nHRMBAf8EBTADAQH/MB0GA1UdDgQWBBR5tFnme7bl5AFzgAiIyBpY9umbbjANBgkq\nhkiG9w0BAQsFAAOCAgEAVR9YqbyyqFDQDLHYGmkgJykIrGF1XIpu+ILlaS/V9lZL\nubhzEFnTIZd+50xx+7LSYK05qAvqFyFWhfFQDlnrzuBZ6brJFe+GnY+EgPbk6ZGQ\n3BebYhtF8GaV0nxvwuo77x/Py9auJ/GpsMiu/X1+mvoiBOv/2X/qkSsisRcOj/KK\nNFtY2PwByVS5uCbMiogziUwthDyC3+6WVwW6LLv3xLfHTjuCvjHIInNzktHCgKQ5\nORAzI4JMPJ+GslWYHb4phowim57iaztXOoJwTdwJx4nLCgdNbOhdjsnvzqvHu7Ur\nTkXWStAmzOVyyghqpZXjFaH3pO3JLF+l+/+sKAIuvtd7u+Nxe5AW0wdeRlN8NwdC\njNPElpzVmbUq4JUagEiuTDkHzsxHpFKVK7q4+63SM1N95R1NbdWhscdCb+ZAJzVc\noyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq\n4RgqsahDYVvTH9w7jXbyLeiNdd8XM2w9U/t7y0Ff/9yi0GE44Za4rF2LN9d11TPA\nmRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d\nemyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=\n-----END CERTIFICATE-----\n-----BEGIN CERTIFICATE-----\nMIIFijCCA3KgAwIBAgIQdY39i658BwD6qSWn4cetFDANBgkqhkiG9w0BAQwFADBf\nMQswCQYDVQQGEwJHQjEYMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMTYwNAYDVQQD\nEy1TZWN0aWdvIFB1YmxpYyBTZXJ2ZXIgQXV0aGVudGljYXRpb24gUm9vdCBSNDYw\nHhcNMjEwMzIyMDAwMDAwWhcNNDYwMzIxMjM1OTU5WjBfMQswCQYDVQQGEwJHQjEY\nMBYGA1UEChMPU2VjdGlnbyBMaW1pdGVkMTYwNAYDVQQDEy1TZWN0aWdvIFB1Ymxp\nYyBTZXJ2ZXIgQXV0aGVudGljYXRpb24gUm9vdCBSNDYwggIiMA0GCSqGSIb3DQEB\nAQUAA4ICDwAwggIKAoICAQCTvtU2UnXYASOgHEdCSe5jtrch/cSV1UgrJnwUUxDa\nef0rty2k1Cz66jLdScK5vQ9IPXtamFSvnl0xdE8H/FAh3aTPaE8bEmNtJZlMKpnz\nSDBh+oF8HqcIStw+KxwfGExxqjWMrfhu6DtK2eWUAtaJhBOqbchPM8xQljeSM9xf\niOefVNlI8JhD1mb9nxc4Q8UBUQvX4yMPFF1bFOdLvt30yNoDN9HWOaEhUTCDsG3X\nME6WW5HwcCSrv0WBZEMNvSE6Lzzpng3LILVCJ8zab5vuZDCQOc2TZYEhMbUjUDM3\nIuM47fgxMMxF/mL50V0yeUKH32rMVhlATc6qu/m1dkmU8Sf4kaWD5QazYw6A3OAS\nVYCmO2a0OYctyPDQ0RTp5A1NDvZdV3LFOxxHVp3i1fuBYYzMTYCQNFu31xR13NgE\nSJ/AwSiItOkcyqex8Va3e0lMWeUgFaiEAin6OJRpmkkGj80feRQXEgyDet4fsZfu\n+Zd4KKTIRJLpfSYFplhym3kT2BFfrsU4YjRosoYwjviQYZ4ybPUHNs2iTG7sijbt\n8uaZFURww3y8nDnAtOFr94MlI1fZEoDlSfB1D++N6xybVCi0ITz8fAr/73trdf+L\nHaAZBav6+CuBQug4urv7qv094PPK306Xlynt8xhW6aWWrL3DkJiy4Pmi1KZHQ3xt\nzwIDAQABo0IwQDAdBgNVHQ4EFgQUVnNYZJX5khqwEioEYnmhQBWIIUkwDgYDVR0P\nAQH/BAQDAgGGMA8GA1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQEMBQADggIBAC9c\nmTz8Bl6MlC5w6tIyMY208FHVvArzZJ8HXtXBc2hkeqK5Duj5XYUtqDdFqij0lgVQ\nYKlJfp/imTYpE0RHap1VIDzYm/EDMrraQKFz6oOht0SmDpkBm+S8f74TlH7Kph52\ngDY9hAaLMyZlbcp+nv4fjFg4exqDsQ+8FxG75gbMY/qB8oFM2gsQa6H61SilzwZA\nFv97fRheORKkU55+MkIQpiGRqRxOF3yEvJ+M0ejf5lG5Nkc/kLnHvALcWxxPDkjB\nJYOcCj+esQMzEhonrPcibCTRAUH4WAP+JWgiH5paPHxsnnVI84HxZmduTILA7rpX\nDhjvLpr3Etiga+kFpaHpaPi8TD8SHkXoUsCjvxInebnMMTzD9joiFgOgyY9mpFui\nTdaBJQbpdqQACj7LzTWb4OE4y2BThihCQRxEV+ioratF4yUQvNs+ZUH7G6aXD+u5\ndHn5HrwdVw1Hr8Mvn4dGp+smWg9WY7ViYG4A++MnESLn/pmPNPW56MORcr3Ywx65\nLvKRRFHQV80MNNVIIb/bE/FmJUNS0nAiNs2fxBx1IK1jcmMGDw4nztJqDby1ORrp\n0XZ60Vzk50lJLVU3aPAaOpg+VBeHVOmmJ1CJeyAvP/+/oYtKR5j/K3tJPsMpRmAY\nQqszKbrAKbkTidOIijlBO8n9pu0f9GBj39ItVQGL\n-----END CERTIFICATE-----\n'
+"""Bounded, nonblocking HTTP service. One client; no lamp switching API."""
+import socket
+import select
+import json
+import os
+from time import ticks_ms, ticks_diff
+
+
+class Web:
+    def __init__(self, get_status, save_config, preview_brightness, remote=None, browser_action=None):
+        self.status, self.save_config = get_status, save_config
+        self.preview_brightness = preview_brightness
+        self.remote = remote
+        self.browser_action = browser_action
+        self.token = ''.join('%02x' % b for b in os.urandom(16))
+        with open('index.html') as f:
+            self.page = f.read().replace('__TOKEN__', self.token).encode()
+        self.server = socket.socket()
+        self.server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self.server.bind(('0.0.0.0', 80))
+        self.server.listen(1)
+        self.server.setblocking(False)
+        self.poll = select.poll()
+        self.poll.register(self.server, select.POLLIN)
+        self.client = None
+
+    def close(self):
+        if self.client:
+            self.poll.unregister(self.client)
+            self.client.close()
+        self.client = None
+        self.rx = bytearray()
+        self.tx = b''
+        self.offset = 0
+
+    def reply(self, code, body, content_type='application/json', location=None):
+        if not isinstance(body, bytes):
+            body = json.dumps(body).encode()
+        self.tx = ('HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\n'
+                   'Connection: close\r\nCache-Control: no-store\r\n'
+                   'X-Content-Type-Options: nosniff\r\n'
+                   'Referrer-Policy: no-referrer\r\n%s\r\n' %
+                   (code, content_type, len(body), 'Location: '+location+'\r\n' if location else '')).encode() + body
+        self.offset = 0
+        self.poll.modify(self.client, select.POLLOUT)
+
+    def request(self):
+        split = self.rx.find(b'\r\n\r\n')
+        if split < 0:
+            if len(self.rx) > 2048:
+                self.reply('431 Request Header Fields Too Large', {'error': 'Header zu gross'})
+            return
+        if split > 2048:
+            raise ValueError('Header zu gross')
+        lines = bytes(self.rx[:split]).decode().split('\r\n')
+        method, path, version = lines[0].split(' ')
+        headers = {}
+        for line in lines[1:]:
+            key, value = line.split(':', 1)
+            key = key.lower()
+            if key in headers:
+                raise ValueError('Doppelter Header')
+            headers[key] = value.strip()
+        if 'transfer-encoding' in headers:
+            raise ValueError('Chunked nicht unterstuetzt')
+        length = int(headers.get('content-length', '0'))
+        limit = 8192 if path.startswith(('/admin/', '/api/')) else 2048
+        if not 0 <= length <= limit:
+            raise ValueError('Inhalt zu gross')
+        if len(self.rx) < split + 4 + length:
+            return
+        if path.startswith('/admin/') and self.remote is not None:
+            body = bytes(self.rx[split + 4:split + 4 + length])
+            code, value = self.remote.handle(method, path, body, headers, ticks_ms())
+            if self.remote.response_nonce is not None:
+                value = self.remote.envelope(code, value)
+            self.reply(code, value)
+        elif method == 'GET' and path == '/':
+            if (getattr(self,'peer',('',))[0].startswith('192.168.4.') and
+                    headers.get('host','').split(':',1)[0] not in ('192.168.4.1','pico-rc-licht.local')):
+                self.reply('302 Found',b'', 'text/plain','http://192.168.4.1/')
+            else:
+                self.reply('200 OK', self.page, 'text/html; charset=utf-8')
+        elif method == 'GET' and path == '/api/config':
+            self.reply('200 OK', self.status())
+        elif method == 'GET' and path == '/api/schema':
+            from web_schema import schema
+            self.reply('200 OK', {'pages':schema()})
+        elif method == 'POST' and self.browser_action is not None and path in (
+                '/api/config','/api/brightness','/api/wifi/scan','/api/wifi/profiles',
+                '/api/update/check','/api/update/install','/api/update/cancel'):
+            # Local UI CSRF protection. No CORS, no public lamp-switching route.
+            local = self.client.getsockname()[0]
+            hosts = (local, local+':80', 'pico-rc-licht.local', 'pico-rc-licht.local:80')
+            host = headers.get('host', '')
+            origin = headers.get('origin')
+            if (host not in hosts or headers.get('x-config-token') != self.token or
+                    origin is not None and origin != 'http://'+host):
+                self.reply('403 Forbidden', {'error':'Bitte die Seite direkt am Pico neu oeffnen'});return
+            if headers.get('content-type','').split(';',1)[0] != 'application/json':
+                raise ValueError('JSON erforderlich')
+            data=json.loads(bytes(self.rx[split+4:split+4+length]).decode())
+            if not isinstance(data,dict):raise ValueError('JSON-Objekt erforderlich')
+            try:
+                self.browser_action(path,data)
+            except ValueError as exc:
+                self.reply('409 Conflict' if str(exc).startswith('Konflikt:') else '400 Bad Request',{'error':str(exc)})
+                return
+            except OSError:
+                self.reply('500 Internal Server Error',{'error':'Speichern fehlgeschlagen; bisherige Datei bleibt erhalten'})
+                return
+            self.reply('200 OK',self.status())
+        elif method == 'POST' and path in ('/api/config', '/api/brightness'):
+            if self.remote is not None:
+                self.reply('403 Forbidden', {'error': 'Offener Hotspot: Aenderungen nur mit Wartungsschluessel'})
+                return
+            if headers.get('x-config-token') != self.token:
+                self.reply('403 Forbidden', {'error': 'Konfigurationstoken fehlt'})
+                return
+            if headers.get('content-type') != 'application/json':
+                raise ValueError('JSON erforderlich')
+            data = json.loads(bytes(self.rx[split + 4:split + 4 + length]).decode())
+            try:
+                if path == '/api/brightness':
+                    self.preview_brightness(data)
+                else:
+                    self.save_config(data)
+            except OSError:
+                self.reply('500 Internal Server Error', {'error': 'Flash-Speichern fehlgeschlagen'})
+                return
+            self.reply('200 OK', {'ok': True})
+        elif method == 'GET' and getattr(self,'peer',('',))[0].startswith('192.168.4.'):
+            self.reply('302 Found',b'', 'text/plain', 'http://192.168.4.1/')
+        else:
+            self.reply('404 Not Found', {'error': 'Nicht gefunden'})
+
+    def step(self):
+        now = ticks_ms()
+        if self.client and ticks_diff(now, self.started) > 3000:
+            self.close()
+        for obj, event in self.poll.poll(0):
+            if obj is self.server:
+                conn, peer = self.server.accept()
+                if self.client:
+                    conn.close()
+                else:
+                    self.close()
+                    self.client = conn
+                    self.peer = peer
+                    conn.setblocking(False)
+                    self.started = now
+                    self.poll.register(conn, select.POLLIN)
+                continue
+            if self.client is None:
+                continue
+            if event & (select.POLLERR | select.POLLHUP):
+                self.close()
+                continue
+            try:
+                if event & select.POLLOUT:
+                    sent = self.client.send(self.tx[self.offset:self.offset + 512])
+                    if sent:
+                        self.offset += sent
+                    if self.offset >= len(self.tx):
+                        self.close()
+                elif event & select.POLLIN:
+                    data = self.client.recv(512)
+                    if not data:
+                        self.close()
+                        continue
+                    self.rx.extend(data)
+                    if len(self.rx) > 10240:
+                        raise ValueError('Anfrage zu gross')
+                    self.request()
+            except ValueError as exc:
+                self.reply('400 Bad Request', {'error': str(exc)})
+            except OSError as exc:
+                if exc.args[0] not in (11, 35):
+                    self.close()
+"""One schema for LCD and browser, preventing divergent settings."""
+from menu import PAGES
+from settings import SCHEMA
+
+LEVELS = ('brake_level', 'white_level', 'kitt_level', 'rear_tail_level', 'indicator_level')
+
+
+def schema():
+    pages = []
+    for title, items in PAGES:
+        fields = []
+        for key, label, step in items:
+            options = None
+            if key == 'police_pattern':options = [[0,'USA'],[1,'Österreich']]
+            elif key == 'brake_direction':options = [[-1,'CH1 negativ'],[1,'CH1 positiv']]
+            elif key == 'front_reversed':options = [[0,'DIN links'],[1,'DIN rechts']]
+            elif step == 'bool':options = [[0,'Normal'],[1,'Umgekehrt']] if ('reverse' in key) else [[0,'Aus'],[1,'Ein']]
+            unit = '%' if key in LEVELS or key in ('roof_max','front_max','steer_threshold','brake_full_pct',
+                'brake_threshold','brake_hysteresis','indicator_tone','kitt_deadband',
+                'emergency_gas_threshold','emergency_brake_threshold') else 'ms' if (
+                key.endswith('_ms') or key.endswith('_period') or key=='blink_period') else ''
+            low, high = SCHEMA[key][1:]
+            fields.append({'key':key,'label':label,'min':0 if key in LEVELS else low,
+                'max':100 if key in LEVELS else high,'step':5 if key in LEVELS else step if type(step) is int else 1,
+                'unit':unit,'options':options,'level':key in LEVELS})
+        pages.append({'title':title,'fields':fields})
+    return pages
+"""Optional home WLAN; AP remains available. No blocking connection wait."""
+import network
+import json
+from core import ticks_diff
+import update_boot as storage
+
+MAX_PROFILES = 8
+
+
+def profiles_config(value):
+    # Read old single-network files without rewriting them until a user saves.
+    if isinstance(value, dict) and set(value) == {'enabled', 'ssid', 'password'}:
+        legacy = validate_config(value)
+        value = {'version': 2, 'enabled': legacy['enabled'], 'profiles':
+                 [{'ssid': legacy['ssid'], 'password': legacy['password']}] if legacy['ssid'] else []}
+    if (not isinstance(value, dict) or set(value) != {'version', 'enabled', 'profiles'} or
+            type(value['version']) is not int or value['version'] != 2 or
+            type(value['enabled']) is not bool or not isinstance(value['profiles'], list) or
+            len(value['profiles']) > MAX_PROFILES):
+        raise ValueError('Ungueltige WLAN-Liste')
+    names = set()
+    for profile in value['profiles']:
+        if (not isinstance(profile, dict) or set(profile) != {'ssid', 'password'} or
+                not isinstance(profile['ssid'], str) or not 1 <= len(profile['ssid'].encode()) <= 32 or
+                not isinstance(profile['password'], str) or
+                not (profile['password'] == '' or 8 <= len(profile['password'].encode()) <= 63) or
+                profile['ssid'] in names):
+            raise ValueError('WLAN-Name oder Passwort ungueltig oder doppelt')
+        names.add(profile['ssid'])
+    return value
+
+
+def validate_config(value):
+    if not isinstance(value, dict) or set(value) != {'enabled', 'ssid', 'password'}:
+        raise ValueError('WLAN-Konfiguration ungueltig')
+    if (type(value['enabled']) is not bool or not isinstance(value['ssid'], str)
+            or not isinstance(value['password'], str)):
+        raise ValueError('WLAN-Konfiguration ungueltig')
+    if value['enabled'] and (not 1 <= len(value['ssid'].encode()) <= 32
+                            or not 8 <= len(value['password'].encode()) <= 63):
+        raise ValueError('WLAN-Name oder Passwortlaenge ungueltig')
+    return value
+
+
+def merge_legacy(previous, new):
+    """Keep other saved networks when the authenticated Mac adds one network."""
+    validate_config(new)
+    if not isinstance(previous, dict) or previous.get('version') != 2:
+        return new
+    current = profiles_config(previous)
+    profiles = [dict(p) for p in current['profiles'] if p['ssid'] != new['ssid']]
+    if new['ssid']:
+        profiles.insert(0, {'ssid': new['ssid'], 'password': new['password']})
+    return profiles_config({'version': 2, 'enabled': new['enabled'], 'profiles': profiles})
+
+
+def decrypt_config(data, key, device_id):
+    """Only call AFTER verifying the request HMAC; never accept plaintext keys."""
+    try:
+        import cryptolib
+        import binascii
+        from remote import mac
+        if (set(data) != {'scheme', 'iv', 'ciphertext'} or data['scheme'] != 'aes256-cbc-v1'
+                or not isinstance(data['iv'], str) or len(data['iv']) != 32
+                or not isinstance(data['ciphertext'], str)
+                or not 32 <= len(data['ciphertext']) <= 2048 or len(data['ciphertext']) % 32):
+            raise ValueError()
+        iv = binascii.unhexlify(data['iv'])
+        encrypted = binascii.unhexlify(data['ciphertext'])
+        encryption_key = binascii.unhexlify(mac(key, b'pico-rc-wifi-encryption-v1'))
+        plain = cryptolib.aes(encryption_key, 2, iv).decrypt(encrypted)
+        padding = plain[-1]
+        if not 1 <= padding <= 16 or plain[-padding:] != bytes([padding]) * padding:
+            raise ValueError()
+        value = json.loads(plain[:-padding].decode())
+        if set(value) != {'device_id', 'wifi'} or value['device_id'] != device_id:
+            raise ValueError()
+        return validate_config(value['wifi'])
+    except (ValueError, TypeError, KeyError, UnicodeError, IndexError):
+        raise ValueError('Verschluesseltes WLAN-Paket ungueltig')
+
+
+class HomeWifi:
+    def __init__(self):
+        self.sta = None
+        self.error = None
+        self.configured = False
+        self.config = {'version': 2, 'enabled': True, 'profiles': []}
+        self.current = None
+        self.index = -1
+        self.attempted_at = None
+        self.scan_pending = False
+        self.scan_result = []
+        self.scan_error = None
+        try:
+            value = storage.read_json(storage.active_path('wifi.json'), self.config)
+            self.config = profiles_config(value)
+            self.configured = bool(self.config['profiles']) and self.config['enabled']
+            try:
+                network.hostname('pico-rc-licht')
+            except (AttributeError, OSError):
+                pass
+            self.sta = network.WLAN(network.STA_IF)
+            self.sta.active(True)
+        except (OSError, ValueError, KeyError, TypeError):
+            self.error = 'Heim-WLAN nicht verfuegbar; Pico-Hotspot verwenden'
+
+    def step(self, now, radio_valid=False, maintenance=False):
+        if self.sta is None or maintenance:
+            return
+        if self.scan_pending and not radio_valid:
+            # The RP2 scan API is synchronous; never run it during RC reception.
+            # Normal sockets/connection attempts below remain nonblocking.
+            self.scan_pending = False
+            try:
+                import machine
+                machine.WDT(timeout=8000).feed()
+                result = self.sta.scan()
+                unique = {}
+                for row in result[:64]:
+                    try:
+                        ssid = row[0].decode('utf-8')
+                    except (UnicodeError, AttributeError):
+                        continue
+                    if ssid and len(ssid.encode()) <= 32 and (ssid not in unique or row[3] > unique[ssid]['rssi']):
+                        unique[ssid] = {'ssid': ssid, 'rssi': int(row[3]), 'secure': row[4] != 0}
+                self.scan_result = sorted(unique.values(), key=lambda p: -p['rssi'])[:24]
+                self.scan_error = None
+            except OSError:
+                self.scan_error = 'WLAN-Suche fehlgeschlagen; bitte erneut versuchen'
+            finally:
+                machine.WDT(timeout=2000).feed()
+        if not self.config['enabled'] or not self.config['profiles']:
+            return
+        try:
+            if self.sta.isconnected():
+                self.error = None
+                self.attempted_at = now
+                return
+            # Avoid reconnect/scanning channel changes while driving.
+            if radio_valid:
+                return
+            if self.attempted_at is None or ticks_diff(now, self.attempted_at) >= 15000:
+                self.index = (self.index + 1) % len(self.config['profiles'])
+                profile = self.config['profiles'][self.index]
+                self.sta.disconnect()
+                self.sta.connect(profile['ssid'], profile['password'])
+                self.current = profile['ssid']
+                self.attempted_at = now
+        except OSError:
+            self.error = 'WLAN-Verbindung fehlgeschlagen; naechster gespeicherter Zugang folgt'
+            self.attempted_at = now
+
+    def public_profiles(self):
+        return [{'ssid': p['ssid'], 'secured': bool(p['password']), 'priority': i + 1}
+                for i, p in enumerate(self.config['profiles'])]
+
+    def edit(self, data):
+        if not isinstance(data, dict):
+            raise ValueError('WLAN-Aktion ungueltig')
+        profiles = [dict(p) for p in self.config['profiles']]
+        action, ssid = data.get('action'), data.get('ssid')
+        if action in ('save', 'remove', 'first'):
+            if not isinstance(ssid, str) or not 1 <= len(ssid.encode()) <= 32:
+                raise ValueError('WLAN-Name ungueltig')
+            old = next((p for p in profiles if p['ssid'] == ssid), None)
+            if action == 'save':
+                password = data.get('password', old['password'] if old else None)
+                if old:
+                    old['password'] = password
+                else:
+                    profiles.append({'ssid': ssid, 'password': password})
+            elif old is None:
+                raise ValueError('WLAN nicht gespeichert')
+            else:
+                profiles.remove(old)
+                if action == 'first':profiles.insert(0, old)
+        else:
+            raise ValueError('WLAN-Aktion ungueltig')
+        new = profiles_config({'version': 2, 'enabled': True, 'profiles': profiles})
+        storage.write_json(storage.active_path('wifi.json'), new)
+        # Try the edited list on the next step; AP is never turned off.
+        if self.sta and (action == 'first' or ssid == self.current or not self.sta.isconnected()):
+            self.sta.disconnect()
+            self.current = None
+            self.attempted_at = None
+            self.index = -1
+        self.config = new
+        self.configured = bool(profiles)
+
+    def request_scan(self, radio_valid):
+        if radio_valid:
+            raise ValueError('Fuer die WLAN-Suche bitte den Sender ausschalten')
+        if self.sta is None:
+            raise ValueError('WLAN nicht verfuegbar')
+        self.scan_pending = True
+
+    def status(self):
+        if self.sta is None:
+            return {'connected': False, 'ip': None, 'error': self.error, 'configured': self.configured, 'code': None}
+        try:
+            connected = self.sta.isconnected()
+            code = self.sta.status() if hasattr(self.sta, 'status') else None
+            failure = self.error
+            for constant, message in (
+                    ('STAT_WRONG_PASSWORD', 'Heim-WLAN: Passwort abgelehnt'),
+                    ('STAT_NO_AP_FOUND', 'Heim-WLAN: kein passender 2.4-GHz-Zugang gefunden'),
+                    ('STAT_CONNECT_FAIL', 'Heim-WLAN: Verbindung abgelehnt')):
+                if code is not None and code == getattr(network, constant, object()):
+                    failure = message
+            return {'connected': connected, 'ip': self.sta.ifconfig()[0] if connected else None,
+                    'error': failure, 'configured': self.configured, 'code': code}
+        except OSError:
+            return {'connected': False, 'ip': None, 'error': 'Pico-Hotspot verwenden'}
+
+
+class Discovery:
+    def __init__(self, device_id):
+        import socket
+        self.socket = None
+        self.payload = json.dumps({'device_id': device_id, 'protocol': 1, 'name': 'Pico-RC-Licht'}).encode()
+        try:
+            self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.socket.bind(('0.0.0.0', 38931))
+            self.socket.setblocking(False)
+        except OSError:
+            if self.socket:
+                self.socket.close()
+            self.socket = None
+
+    def step(self):
+        if self.socket:
+            try:
+                data, address = self.socket.recvfrom(64)
+                if data == b'PICO_RC_DISCOVER_V1':
+                    self.socket.sendto(self.payload, address)
+            except OSError:
+                pass
