@@ -14,7 +14,7 @@ Die Displaybedienung bleibt erhalten: zwei Werte pro Seite, A/B für Plus/Minus 
 
 ## Updates
 
-Nach Verbindung mit dem Internet und anschließend alle sechs Stunden prüft das Gerät die [GitHub Releases](https://github.com/maximum1908/pico-rc-licht/releases). Die Webseite zeigt ein passendes, signiertes Update an. Erst „Version … installieren“ startet den Download. Es wird kein GitHub-Konto oder Token im Fahrzeug benötigt.
+Bei ausgeschalteter Fernsteuerung prüft das Gerät nach Verbindung mit dem Internet und anschließend alle sechs Stunden die [GitHub Releases](https://github.com/maximum1908/pico-rc-licht/releases). Die Webseite zeigt ein passendes, signiertes Update an. Erst „Version … installieren“ startet den Download. Es wird kein GitHub-Konto oder Token im Fahrzeug benötigt. Bei fehlender Netzwerkzeit übernimmt die Webseite automatisch die Uhrzeit des Browsers für die HTTPS-Prüfung.
 
 Das komplette Paket wird zuerst in einen separaten Bereich geladen und geprüft. Die bisherige Anwendung und die Einstellungen werden gesichert. Nach einem Neustart bestätigt die neue Anwendung ihren gesunden Start; ein nicht bestätigter Teststart führt über den vorhandenen Wiederherstellungsloader zur vorherigen Version zurück. Fortschritt und Fehler sind auf Webseite und Display sichtbar.
 
@@ -48,6 +48,8 @@ python3 -B tools/release.py verify --out releases/current
 ```
 
 GitHub prüft zusätzlich Signaturverifikation, Browseranfragen und WLAN-Verbindung im Teststart mit dem echten MicroPython-1.29-Interpreter. TLS und Hardware benötigen ergänzend den Gerätetest.
+
+**Prüfstatus von 2026.12.11.7:** Die lokalen Softwaretests sind bestanden. Der vollständige GitHub-Updateablauf auf einem Pico und die Web-Korrektur auf der RP2-Hardware sind noch nicht abschließend geprüft; die Gerätearbeiten sind pausiert. Details: [Prüfstatus](docs/PRUEFSTATUS.md).
 
 Neue Versionen: [Veröffentlichungsablauf](docs/VEROEFFENTLICHUNG.md). Erstinstallation bzw. Umstieg von der vorhandenen WLAN-Version: [Installation und Wiederherstellung](docs/INSTALLATION.md). Sicherheitsmodell, Grenzen und Fremdkomponenten: [Technik](docs/TECHNIK.md).
 

@@ -718,8 +718,8 @@ class Controller:
                     effect[2][led] = upper[led]
         return effect
 """Release identity, generated and signed with every application bundle."""
-VERSION = '2026.12.11.5'
-BUILD = 2026121105
+VERSION = '2026.12.11.7'
+BUILD = 2026121107
 TARGET = 'pico2w-rc-lcd13-gp0-4-1-pwm22-28-rx27-v1'
 MIN_RUNTIME = (1, 29, 0)
 REPOSITORY = 'maximum1908/pico-rc-licht'
@@ -846,7 +846,13 @@ class GitHubUpdater:
             'notes':self.candidate['notes'] if self.candidate else '',
             'progress':98 if trial else self.progress,'checked':self.checked,'rolled_back':self.rolled_back,
             'source':'https://github.com/'+REPOSITORY+'/releases',
-            'verified':self.candidate is not None,'busy':self.maintenance}
+            'verified':self.candidate is not None,'busy':self.maintenance,
+            'time_needed':not self.clock.ready()}
+
+    def set_time(self, stamp):
+        if self.maintenance or recovery.trial:raise ValueError('Update laeuft bereits')
+        self.clock.set_unix_time(stamp)
+        self.requested=True;self.next_try=None
 
     def check(self):
         if self.maintenance or recovery.trial:raise ValueError('Update laeuft bereits')
@@ -921,7 +927,20 @@ class GitHubUpdater:
                 if self.maintenance:self.fail('WLAN-Verbindung unterbrochen; bitte erneut installieren',now)
                 elif not self.fetch:self.message='Internet-WLAN verbinden, um nach Updates zu suchen'
                 return
-            dns=self.wifi.sta.ifconfig()[3]
+            if not self.maintenance and self.get_status()['valid']:
+                # Certificate/signature work can take longer than one RC frame.
+                # Keep automatic checks pending until the transmitter is off.
+                if self.fetch:
+                    self.fetch.close();self.fetch=None;self.requested=True;self.state='idle'
+                self.message='Updatepruefung wartet, bis der Sender ausgeschaltet ist'
+                return
+            address, _, gateway, dns = self.wifi.sta.ifconfig()
+            # lwIP shares its DNS setting across AP and STA. Never send an
+            # internet lookup to our own captive DNS responder.
+            if dns in ('0.0.0.0', '192.168.4.1', address):
+                dns = gateway if gateway not in ('0.0.0.0','192.168.4.1',address) else '1.1.1.1'
+            if self.clock.error:
+                dns = '1.1.1.1'  # retry independently of a stale DHCP DNS entry
             if self.maintenance and self.get_status()['valid']:
                 self.fail('Sender eingeschaltet: Update abgebrochen, bisherige Version aktiv',now);return
             if not self.clock.step(now,dns):
@@ -994,6 +1013,7 @@ class GitHubUpdater:
 const token='__TOKEN__';
 const $=id=>document.getElementById(id);
 const fields=new Map(), baseline={}, dirty=new Set();
+let timeSent=false;
 let loaded=false,saving=false,reading=false,online=false,state=null,previewTimer=null,previewBusy=false;
 let requestChain=Promise.resolve();
 function request(path,data){const execute=()=>httpRequest(path,data);const next=requestChain.then(execute,execute);requestChain=next.catch(()=>{});return next;}
@@ -1016,7 +1036,7 @@ function apply(d,acknowledged=[]){state=d;online=true;loaded=true;for(const [key
 const u=d.updates||{};$('installed').textContent='Installiert: '+(u.installed||'wird gelesen');$('update-message').textContent=u.available?'Neue Version '+u.available+' · '+u.message:u.message||'Updateprüfung wird vorbereitet';$('update-error').textContent=(u.error||'')+(u.rolled_back?'\nUpdate '+u.rolled_back+' wurde zurückgesetzt; die bisherige Version läuft.':'');$('release-notes').textContent=u.notes||'';$('install-update').hidden=!u.available||u.busy;$('install-update').disabled=!u.verified||!!d.valid||!!d.dirty||!!d.maintenance;$('install-update').textContent=u.available?'Version '+u.available+' installieren':'Update installieren';$('check-update').disabled=!!d.maintenance||u.state==='checking';$('cancel-update').hidden=u.state!=='downloading';$('progress-wrap').hidden=!u.busy&&!d.update_trial;$('update-progress').value=u.progress||0;$('progress-label').textContent=(u.progress||0)+' %';
 if(u.available&&(d.valid||d.dirty))$('update-message').textContent+=' · '+(d.valid?'Zur Installation Fernsteuerung ausschalten.':'Zuerst Einstellungen speichern.');
 const w=d.wifi||{profiles:[],networks:[]};$('wifi-status').textContent=w.scanning?'WLANs werden gesucht …':d.network?.connected?'Verbunden mit '+(w.ssid||'gespeichertem WLAN')+' · '+d.network.ip:d.network?.configured?'Verbindung zu einem gespeicherten WLAN wird aufgebaut.':'Noch keine Internetverbindung. Speichere hier ein WLAN.';$('wifi-error').textContent=w.error||d.network?.error||'';$('scan-wifi').disabled=!!d.valid||!!d.maintenance||w.scanning;$('save-wifi').disabled=!!d.valid||!!d.maintenance;const ns=JSON.stringify(w.networks||[]);if(ns!==networksSignature){drawNetworks(w.networks||[]);networksSignature=ns;}const ps=JSON.stringify([w.profiles||[],!!d.valid,!!d.maintenance]);if(ps!==profilesSignature){drawProfiles(w.profiles||[]);profilesSignature=ps;}dirtyStatus();}
-async function read(){if(reading||saving||previewBusy)return;reading=true;try{if(!fields.size){const schema=await request('/api/schema');buildSettings(schema.pages);}const next=await request('/api/config');if(state?.updates?.installed&&state.updates.installed!==next.updates?.installed&&!next.update_trial&&!next.maintenance&&!dirty.size){location.reload();return;}apply(next);}catch(e){online=false;$('connection').textContent=state?.updates?.busy?'Pico startet neu – Verbindung wird wiederhergestellt …':'Pico gerade nicht erreichbar – erneuter Versuch folgt';for(const name of ['front','roof'])$(name+'-state').textContent='Status nicht aktuell';$('radio').textContent='Status nicht aktuell';$('install-update').disabled=$('check-update').disabled=$('scan-wifi').disabled=$('save-wifi').disabled=true;dirtyStatus();}finally{reading=false;}}
+async function read(){if(reading||saving||previewBusy)return;reading=true;try{if(!fields.size){const schema=await request('/api/schema');buildSettings(schema.pages);}const next=await request('/api/config');if(state?.updates?.installed&&state.updates.installed!==next.updates?.installed&&!next.update_trial&&!next.maintenance&&!dirty.size){location.reload();return;}apply(next);if(next.updates?.time_needed&&!next.maintenance&&!timeSent){apply(await request('/api/time',{unix:Math.floor(Date.now()/1000)}));timeSent=true;}}catch(e){online=false;$('connection').textContent=state?.updates?.busy?'Pico startet neu – Verbindung wird wiederhergestellt …':'Pico gerade nicht erreichbar – erneuter Versuch folgt';for(const name of ['front','roof'])$(name+'-state').textContent='Status nicht aktuell';$('radio').textContent='Status nicht aktuell';$('install-update').disabled=$('check-update').disabled=$('scan-wifi').disabled=$('save-wifi').disabled=true;dirtyStatus();}finally{reading=false;}}
 $('form').addEventListener('submit',async e=>{e.preventDefault();clearTimeout(previewTimer);if(!loaded||saving||previewBusy||!online||state?.maintenance)return;if(!dirty.size){message('Keine neuen Änderungen.');return;}if(!$('form').reportValidity())return;saving=true;const keys=[...dirty];try{const payload=changesFor(keys);const result=await request('/api/config',payload);for(const key of keys)dirty.delete(key);apply(result);message('Einstellungen dauerhaft gespeichert.');}catch(e){message(e.message,true);}finally{saving=false;for(const {input} of fields.values())input.disabled=!!state?.maintenance;dirtyStatus();}});
 $('networks').addEventListener('change',()=>{$('ssid').value=$('networks').value;});
 $('scan-wifi').onclick=async()=>{try{apply(await request('/api/wifi/scan',{}));}catch(e){message(e.message,true);}};
@@ -1357,6 +1377,8 @@ try:
             home_wifi.edit(data)
         elif path == '/api/update/check':
             updater.check()
+        elif path == '/api/time':
+            updater.set_time(data.get('unix'))
         elif path == '/api/update/install':
             updater.install(data.get('release'))
         elif path == '/api/update/cancel':
@@ -1700,6 +1722,15 @@ class NetworkClock:
         if self.dns:self.dns.close();self.dns = None
         if self.sock:self.sock.close();self.sock = None
 
+    def set_unix_time(self, stamp):
+        if type(stamp) is not int or not 1735689600 <= stamp < 4102444800:
+            raise ValueError('Browser-Uhrzeit unplausibel')
+        delta = 946684800 if time.gmtime(0)[0] == 2000 else 0
+        value = time.gmtime(stamp - delta)
+        import machine
+        machine.RTC().datetime((value[0],value[1],value[2],value[6],value[3],value[4],value[5],0))
+        self.close();self.started = self.retry_at = None;self.error = None
+
     def step(self, now, server):
         if self.ready():self.close();return True
         try:
@@ -1733,7 +1764,7 @@ class NetworkClock:
                 return True
         except (OSError, ValueError) as exc:
             self.close();self.started = None;self.retry_at = now
-            self.error = 'Uhrzeit noch nicht verfuegbar; Updatepruefung wartet'
+            self.error = 'Zeitabfrage fehlgeschlagen: '+str(exc)
         return False
 
 
@@ -2785,10 +2816,14 @@ class Web:
             self.reply('200 OK', {'pages':schema()})
         elif method == 'POST' and self.browser_action is not None and path in (
                 '/api/config','/api/brightness','/api/wifi/scan','/api/wifi/profiles',
-                '/api/update/check','/api/update/install','/api/update/cancel'):
+                '/api/update/check','/api/update/install','/api/update/cancel','/api/time'):
             # Local UI CSRF protection. No CORS, no public lamp-switching route.
-            local = self.client.getsockname()[0]
-            hosts = (local, local+':80', 'pico-rc-licht.local', 'pico-rc-licht.local:80')
+            # RP2/lwIP sockets do not implement getsockname(). Read the actual
+            # interface address through the existing network status instead.
+            addresses = ['192.168.4.1', 'pico-rc-licht.local']
+            station = self.status().get('network', {}).get('ip')
+            if station:addresses.append(station)
+            hosts = addresses + [address+':80' for address in addresses]
             host = headers.get('host', '')
             origin = headers.get('origin')
             if (host not in hosts or headers.get('x-config-token') != self.token or
@@ -2837,7 +2872,8 @@ class Web:
             self.close()
         for obj, event in self.poll.poll(0):
             if obj is self.server:
-                conn, peer = self.server.accept()
+                try:conn, peer = self.server.accept()
+                except OSError:continue
                 if self.client:
                     conn.close()
                 else:
@@ -2874,6 +2910,10 @@ class Web:
             except OSError as exc:
                 if exc.args[0] not in (11, 35):
                     self.close()
+            except Exception:
+                # A malformed/unsupported web request must not stop lighting.
+                try:self.reply('500 Internal Server Error', {'error':'Webanfrage konnte nicht verarbeitet werden'})
+                except Exception:self.close()
 """One schema for LCD and browser, preventing divergent settings."""
 from menu import PAGES
 from settings import SCHEMA
@@ -2995,6 +3035,8 @@ class HomeWifi:
         self.scan_pending = False
         self.scan_result = []
         self.scan_error = None
+        self.reconnect_pending = False
+        self.reconnect_at = None
         try:
             value = storage.read_json(storage.active_path('wifi.json'), self.config)
             self.config = profiles_config(value)
@@ -3013,6 +3055,12 @@ class HomeWifi:
         # Downloads pause reconnection, but boot probation must not lock it out.
         if self.sta is None or maintenance and not storage.trial:
             return
+        if self.reconnect_pending:
+            if self.reconnect_at is None:self.reconnect_at = now
+            if ticks_diff(now,self.reconnect_at) < 1000:return
+            self.sta.disconnect()
+            self.current = None;self.attempted_at = None;self.index = -1
+            self.reconnect_pending = False;self.reconnect_at = None
         if self.scan_pending and not radio_valid and not maintenance:
             # The RP2 scan API is synchronous; never run it during RC reception.
             # Normal sockets/connection attempts below remain nonblocking.
@@ -3086,10 +3134,11 @@ class HomeWifi:
         storage.write_json(storage.active_path('wifi.json'), new)
         # Try the edited list on the next step; AP is never turned off.
         if self.sta and (action == 'first' or ssid == self.current or not self.sta.isconnected()):
-            self.sta.disconnect()
-            self.current = None
-            self.attempted_at = None
-            self.index = -1
+            if self.sta.isconnected():
+                # Let the browser receive its save acknowledgement first.
+                self.reconnect_pending = True;self.reconnect_at = None
+            else:
+                self.current = None;self.attempted_at = None;self.index = -1
         self.config = new
         self.configured = bool(profiles)
 

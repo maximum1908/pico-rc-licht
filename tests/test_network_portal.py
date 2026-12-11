@@ -10,6 +10,16 @@ from settings import SCHEMA
 import test_wlan as fixture
 
 class TransportTests(unittest.TestCase):
+ def test_browser_time_is_bounded_and_converted_to_rtc(self):
+  import netfetch
+  captured=[]
+  machine=types.SimpleNamespace(RTC=lambda:types.SimpleNamespace(datetime=captured.append))
+  clock=netfetch.NetworkClock()
+  with patch.dict(sys.modules,{'machine':machine}):
+   clock.set_unix_time(1796983200)
+   self.assertEqual(captured[0][:3],(2026,12,11))
+   for bad in (True,0,4102444800,'now'):
+    with self.assertRaises(ValueError):clock.set_unix_time(bad)
  def test_content_length_truncation_overrun_encoding_and_ambiguous_headers(self):
   out=[];body=BodyDecoder({'content-length':'5'},5,out.append);body.feed(b'abc');body.feed(b'de')
   self.assertTrue(body.finished);self.assertEqual(b''.join(out),b'abcde')
@@ -112,5 +122,13 @@ class ProfilesTests(unittest.TestCase):
    self.wifi.step(1,radio_valid=False,maintenance=True)
   self.assertIn(('connect','home'),self.calls)
   self.assertTrue(self.wifi.scan_pending)  # No scan while the test start runs.
+ def test_connected_wifi_edit_leaves_time_for_http_save_acknowledgement(self):
+  self.wifi.edit({'action':'save','ssid':'home','password':'very-secret'})
+  self.station.connected=True;self.wifi.current='home'
+  self.wifi.edit({'action':'first','ssid':'home'})
+  self.assertTrue(self.station.connected)
+  self.wifi.step(0);self.wifi.step(999);self.assertTrue(self.station.connected)
+  self.wifi.step(1000);self.assertFalse(self.wifi.reconnect_pending)
+  self.assertIn(('connect','home'),self.calls)
 
 if __name__=='__main__':unittest.main()

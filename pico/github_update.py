@@ -114,7 +114,13 @@ class GitHubUpdater:
             'notes':self.candidate['notes'] if self.candidate else '',
             'progress':98 if trial else self.progress,'checked':self.checked,'rolled_back':self.rolled_back,
             'source':'https://github.com/'+REPOSITORY+'/releases',
-            'verified':self.candidate is not None,'busy':self.maintenance}
+            'verified':self.candidate is not None,'busy':self.maintenance,
+            'time_needed':not self.clock.ready()}
+
+    def set_time(self, stamp):
+        if self.maintenance or recovery.trial:raise ValueError('Update laeuft bereits')
+        self.clock.set_unix_time(stamp)
+        self.requested=True;self.next_try=None
 
     def check(self):
         if self.maintenance or recovery.trial:raise ValueError('Update laeuft bereits')
@@ -189,7 +195,20 @@ class GitHubUpdater:
                 if self.maintenance:self.fail('WLAN-Verbindung unterbrochen; bitte erneut installieren',now)
                 elif not self.fetch:self.message='Internet-WLAN verbinden, um nach Updates zu suchen'
                 return
-            dns=self.wifi.sta.ifconfig()[3]
+            if not self.maintenance and self.get_status()['valid']:
+                # Certificate/signature work can take longer than one RC frame.
+                # Keep automatic checks pending until the transmitter is off.
+                if self.fetch:
+                    self.fetch.close();self.fetch=None;self.requested=True;self.state='idle'
+                self.message='Updatepruefung wartet, bis der Sender ausgeschaltet ist'
+                return
+            address, _, gateway, dns = self.wifi.sta.ifconfig()
+            # lwIP shares its DNS setting across AP and STA. Never send an
+            # internet lookup to our own captive DNS responder.
+            if dns in ('0.0.0.0', '192.168.4.1', address):
+                dns = gateway if gateway not in ('0.0.0.0','192.168.4.1',address) else '1.1.1.1'
+            if self.clock.error:
+                dns = '1.1.1.1'  # retry independently of a stale DHCP DNS entry
             if self.maintenance and self.get_status()['valid']:
                 self.fail('Sender eingeschaltet: Update abgebrochen, bisherige Version aktiv',now);return
             if not self.clock.step(now,dns):

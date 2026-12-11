@@ -97,6 +97,15 @@ class NetworkClock:
         if self.dns:self.dns.close();self.dns = None
         if self.sock:self.sock.close();self.sock = None
 
+    def set_unix_time(self, stamp):
+        if type(stamp) is not int or not 1735689600 <= stamp < 4102444800:
+            raise ValueError('Browser-Uhrzeit unplausibel')
+        delta = 946684800 if time.gmtime(0)[0] == 2000 else 0
+        value = time.gmtime(stamp - delta)
+        import machine
+        machine.RTC().datetime((value[0],value[1],value[2],value[6],value[3],value[4],value[5],0))
+        self.close();self.started = self.retry_at = None;self.error = None
+
     def step(self, now, server):
         if self.ready():self.close();return True
         try:
@@ -130,7 +139,7 @@ class NetworkClock:
                 return True
         except (OSError, ValueError) as exc:
             self.close();self.started = None;self.retry_at = now
-            self.error = 'Uhrzeit noch nicht verfuegbar; Updatepruefung wartet'
+            self.error = 'Zeitabfrage fehlgeschlagen: '+str(exc)
         return False
 
 

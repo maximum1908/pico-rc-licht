@@ -92,6 +92,8 @@ class HomeWifi:
         self.scan_pending = False
         self.scan_result = []
         self.scan_error = None
+        self.reconnect_pending = False
+        self.reconnect_at = None
         try:
             value = storage.read_json(storage.active_path('wifi.json'), self.config)
             self.config = profiles_config(value)
@@ -110,6 +112,12 @@ class HomeWifi:
         # Downloads pause reconnection, but boot probation must not lock it out.
         if self.sta is None or maintenance and not storage.trial:
             return
+        if self.reconnect_pending:
+            if self.reconnect_at is None:self.reconnect_at = now
+            if ticks_diff(now,self.reconnect_at) < 1000:return
+            self.sta.disconnect()
+            self.current = None;self.attempted_at = None;self.index = -1
+            self.reconnect_pending = False;self.reconnect_at = None
         if self.scan_pending and not radio_valid and not maintenance:
             # The RP2 scan API is synchronous; never run it during RC reception.
             # Normal sockets/connection attempts below remain nonblocking.
@@ -183,10 +191,11 @@ class HomeWifi:
         storage.write_json(storage.active_path('wifi.json'), new)
         # Try the edited list on the next step; AP is never turned off.
         if self.sta and (action == 'first' or ssid == self.current or not self.sta.isconnected()):
-            self.sta.disconnect()
-            self.current = None
-            self.attempted_at = None
-            self.index = -1
+            if self.sta.isconnected():
+                # Let the browser receive its save acknowledgement first.
+                self.reconnect_pending = True;self.reconnect_at = None
+            else:
+                self.current = None;self.attempted_at = None;self.index = -1
         self.config = new
         self.configured = bool(profiles)
 

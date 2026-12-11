@@ -65,7 +65,6 @@ class Socket:
     def bind(self, *args):pass
     def listen(self, *args):pass
     def setblocking(self, *args):pass
-    def getsockname(self):return ('192.168.4.1',80)
 class Sockets:
     SOL_SOCKET = SO_REUSEADDR = 1
     def socket(self):return Socket()

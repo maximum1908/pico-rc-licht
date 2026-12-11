@@ -88,10 +88,14 @@ class Web:
             self.reply('200 OK', {'pages':schema()})
         elif method == 'POST' and self.browser_action is not None and path in (
                 '/api/config','/api/brightness','/api/wifi/scan','/api/wifi/profiles',
-                '/api/update/check','/api/update/install','/api/update/cancel'):
+                '/api/update/check','/api/update/install','/api/update/cancel','/api/time'):
             # Local UI CSRF protection. No CORS, no public lamp-switching route.
-            local = self.client.getsockname()[0]
-            hosts = (local, local+':80', 'pico-rc-licht.local', 'pico-rc-licht.local:80')
+            # RP2/lwIP sockets do not implement getsockname(). Read the actual
+            # interface address through the existing network status instead.
+            addresses = ['192.168.4.1', 'pico-rc-licht.local']
+            station = self.status().get('network', {}).get('ip')
+            if station:addresses.append(station)
+            hosts = addresses + [address+':80' for address in addresses]
             host = headers.get('host', '')
             origin = headers.get('origin')
             if (host not in hosts or headers.get('x-config-token') != self.token or
@@ -140,7 +144,8 @@ class Web:
             self.close()
         for obj, event in self.poll.poll(0):
             if obj is self.server:
-                conn, peer = self.server.accept()
+                try:conn, peer = self.server.accept()
+                except OSError:continue
                 if self.client:
                     conn.close()
                 else:
@@ -177,3 +182,7 @@ class Web:
             except OSError as exc:
                 if exc.args[0] not in (11, 35):
                     self.close()
+            except Exception:
+                # A malformed/unsupported web request must not stop lighting.
+                try:self.reply('500 Internal Server Error', {'error':'Webanfrage konnte nicht verarbeitet werden'})
+                except Exception:self.close()

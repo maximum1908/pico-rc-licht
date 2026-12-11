@@ -101,7 +101,7 @@ class SignedReleaseTests(unittest.TestCase):
   self.status={'valid':False,'dirty':False,'maintenance':False,'error':None,'display_failed':False}
   wifi=types.SimpleNamespace(status=lambda:{'connected':True},sta=types.SimpleNamespace(ifconfig=lambda:('ip','mask','gw','192.168.1.1')),scan_pending=False)
   manager=ota.GitHubUpdater(lambda:self.status,wifi,lambda changes:None,0,Fetcher)
-  manager.clock=types.SimpleNamespace(step=lambda now,dns:True)
+  manager.clock=types.SimpleNamespace(step=lambda now,dns:True,ready=lambda:True,error=None)
   return manager
  def test_automatic_check_only_announces_and_requires_exact_confirmation(self):
   manager=self.manager()
@@ -135,5 +135,18 @@ class SignedReleaseTests(unittest.TestCase):
   self.assertFalse(manager.maintenance)
   self.assertIn('TLS capability',manager.error)
   self.h.assert_original()
+ def test_captive_dns_is_never_used_for_internet_updates(self):
+  manager=self.manager();calls=[]
+  manager.wifi.sta.ifconfig=lambda:('192.168.1.99','mask','192.168.1.1','192.168.4.1')
+  manager.clock.step=lambda now,dns:calls.append(dns) or False
+  manager.step(0);self.assertEqual(calls,['192.168.1.1'])
+  manager.clock.error='DNS failure';manager.step(1)
+  self.assertEqual(calls[-1],'1.1.1.1')
+ def test_radio_reception_defers_crypto_checks_and_cancels_an_ongoing_check(self):
+  manager=self.manager();self.status['valid']=True
+  manager.step(0);self.assertIsNone(manager.fetch);self.assertTrue(manager.requested)
+  self.status['valid']=False;manager.step(1);self.assertIsNotNone(manager.fetch)
+  self.status['valid']=True;manager.step(2)
+  self.assertIsNone(manager.fetch);self.assertTrue(manager.requested);self.assertFalse(manager.maintenance)
 
 if __name__=='__main__':unittest.main()

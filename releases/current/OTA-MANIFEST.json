@@ -1,5 +1,5 @@
 {
-  "release": "2026.12.11.5",
+  "release": "2026.12.11.7",
   "files": [
     {
       "name": "buttons.py",
@@ -14,17 +14,17 @@
     {
       "name": "firmware_meta.py",
       "size": 434,
-      "sha256": "9bc134ac86bbe2549df3f4aa069704d491d6309058387dc090c337646c928c6e"
+      "sha256": "e11ae68a4832db00aeea2929a232205905def94c0bd049b1837f4e5b52cfee6a"
     },
     {
       "name": "github_update.py",
-      "size": 12312,
-      "sha256": "1ff43ce7f8b83ba16f03a983b7348f9e4e0df6f7cc22957ee1cec10bc7bfb6f5"
+      "size": 13458,
+      "sha256": "21eea8cd4e999990ec9ff6620bc2120e291fe3977e687f9eb6478a237eaf4eab"
     },
     {
       "name": "index.html",
-      "size": 19590,
-      "sha256": "7034a344d30600b3422469319919517750020fc3805f8b0e5403616927f678f8"
+      "size": 19754,
+      "sha256": "6c872f10af57b8f085fd787869f37df662b4e522b56fd7b4bb931b14a9663caa"
     },
     {
       "name": "lcd.py",
@@ -33,8 +33,8 @@
     },
     {
       "name": "main.py",
-      "size": 13858,
-      "sha256": "974a07b4b75df0a6b9a14bbe37db40653f9cf89cbe662181d2ec5bdd3e74d62f"
+      "size": 13939,
+      "sha256": "b6de0651fc66ffe607690e7f395eb912baa9775ec133c3ee551dc0c5e0e2cda8"
     },
     {
       "name": "menu.py",
@@ -43,8 +43,8 @@
     },
     {
       "name": "netfetch.py",
-      "size": 14725,
-      "sha256": "502016fbd200e3fb68d32f9fc2cbf90d7a19c707356af626e626545dabe60c87"
+      "size": 15184,
+      "sha256": "a0341a50d4845518c47f2896c28105b679e37214eb9a8e4ac06243ff942cb551"
     },
     {
       "name": "panel.py",
@@ -88,8 +88,8 @@
     },
     {
       "name": "web.py",
-      "size": 8474,
-      "sha256": "3005b05bee43a9a05a8a0b1d99673f282fc154a1fb26221e7c7b1b0579e78ab9"
+      "size": 9067,
+      "sha256": "a208f520cf64cfff6bb64422ea53a7e9ef4519d4d88d85f423e510174b2dc601"
     },
     {
       "name": "web_schema.py",
@@ -98,8 +98,8 @@
     },
     {
       "name": "wifi.py",
-      "size": 11240,
-      "sha256": "205cef5bf323be513be0287d5451b8fea3e550530c446c0d7e4812164a5b97ae"
+      "size": 11798,
+      "sha256": "c0c1d8ab2a0f981728625947894d358eeb4fd1094ff900a379bcc65a8d324d89"
     }
   ]
 }

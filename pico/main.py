@@ -231,6 +231,8 @@ try:
             home_wifi.edit(data)
         elif path == '/api/update/check':
             updater.check()
+        elif path == '/api/time':
+            updater.set_time(data.get('unix'))
         elif path == '/api/update/install':
             updater.install(data.get('release'))
         elif path == '/api/update/cancel':

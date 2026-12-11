@@ -15,7 +15,7 @@ class BrowserApiTests(unittest.TestCase):
   self.handler.browser_action=lambda path,data:self.calls.append((path,data))
   self.handler.status=lambda:{'config':{},'ok':True}
   self.handler.page=b'<html>settings</html>'
-  self.handler.client=types.SimpleNamespace(getsockname=lambda:('192.168.4.1',80))
+  self.handler.client=types.SimpleNamespace()  # RP2 sockets have no getsockname
   self.handler.peer=('192.168.4.2',1234)
   self.handler.reply=lambda *args:self.answers.append(args)
  def send(self,path,method='POST',data=None,headers=None):
@@ -45,6 +45,10 @@ class BrowserApiTests(unittest.TestCase):
   self.assertEqual(response[0],'200 OK')
   self.assertEqual(set(self.calls[-1][1]['changes']),set(config))
   with self.assertRaises(ValueError):self.send('/api/config',data={'excess':'x'*8192})
+ def test_home_wlan_host_uses_interface_status_without_getsockname(self):
+  self.handler.status=lambda:{'network':{'ip':'192.168.1.99'}}
+  self.assertEqual(self.send('/api/config',headers={'Host':'192.168.1.99','Origin':'http://192.168.1.99'})[0],'200 OK')
+  self.assertEqual(self.send('/api/config',headers={'Host':'192.168.1.42'})[0],'403 Forbidden')
  def test_web_schema_and_confirmation_routes_do_not_directly_switch_lamps(self):
   self.assertEqual(self.send('/api/schema','GET')[0],'200 OK')
   self.assertEqual(len(self.answers[-1][1]['pages']),18)
