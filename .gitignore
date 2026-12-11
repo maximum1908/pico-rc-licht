@@ -1,0 +1,15 @@
+__pycache__/
+*.pyc
+.venv/
+work/
+dist/
+private/
+*.pem
+*.key
+*private*.json
+*admin_key*.json
+*WLAN-Sicherung*/
+pico/wifi.json
+pico/config.json
+pico/secrets.py
+.DS_Store
