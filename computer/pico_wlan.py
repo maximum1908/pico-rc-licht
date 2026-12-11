@@ -210,8 +210,8 @@ def upload(client, bundle, directory, log=print, wait_seconds=100):
     client.request('POST', '/admin/begin', manifest)
     try:
         for name, content in payloads.items():
-            for offset in range(0, len(content), 256):
-                chunk = {'name': name, 'offset': offset, 'data': content[offset:offset+256].hex()}
+            for offset in range(0, len(content), 512):
+                chunk = {'name': name, 'offset': offset, 'data': content[offset:offset+512].hex()}
                 for attempt in range(4):
                     try:
                         client.request('POST', '/admin/chunk', chunk)
@@ -222,12 +222,12 @@ def upload(client, bundle, directory, log=print, wait_seconds=100):
                         time.sleep(.5)
                         progress = client.status()['admin']
                         received = progress.get('received', {}).get(name)
-                        expected_end = offset + min(256, len(content) - offset)
+                        expected_end = offset + min(512, len(content) - offset)
                         if (not progress['maintenance'] or progress['trial']
                                 or received not in (offset, expected_end)):
                             raise RemoteError('Upload-Zustand verloren; aktive Software bleibt erhalten')
                         log('Dateiblock nach Verbindungsunterbrechung geprueft: '+name+' @ '+str(offset))
-                time.sleep(.15)
+                time.sleep(.05)
             log('Geprueft: ' + name)
     except Exception:
         try:

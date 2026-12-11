@@ -1,5 +1,5 @@
 {
-  "release": "2026.12.11.1",
+  "release": "2026.12.11.2",
   "files": [
     {
       "name": "buttons.py",
@@ -14,7 +14,7 @@
     {
       "name": "firmware_meta.py",
       "size": 434,
-      "sha256": "ea3e5951c1fa353abbdaf9e7557862f3123761e36f8c69f105263154ed91f563"
+      "sha256": "2b2f98e79d0611e23fbd022ff53f7ef558d82c267048f5fcfadd1cbddbfb211e"
     },
     {
       "name": "github_update.py",
@@ -83,8 +83,8 @@
     },
     {
       "name": "tls_roots.py",
-      "size": 7583,
-      "sha256": "363785555e0a85ee931b7e1ab812078d93c5c69d10e9d689746c716724b365b4"
+      "size": 9395,
+      "sha256": "fb666b782bf5adf10fd7d02b5b2937be3a1117090c0159c3ff3858c03a5be8e2"
     },
     {
       "name": "web.py",

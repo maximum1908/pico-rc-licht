@@ -18,7 +18,7 @@ Captive DNS hört ausschließlich am Hotspot und beantwortet nur lokale Hotspot-
 
 ## Fremdkomponenten
 
-- `pico/tls_roots.py`: ausgewählte unveränderte Zertifikate aus certifi 2026.10.19 / Mozilla CA Store, MPL-2.0. Auswahl: DigiCert Global Root G2, USERTrust RSA Certification Authority, ISRG Root X1, Sectigo Public Server Authentication Root R46. Lizenz: [CERTIFI-MPL-2.0.txt](licenses/CERTIFI-MPL-2.0.txt), Quelle: https://github.com/certifi/python-certifi.
+- `pico/tls_roots.py`: ausgewählte unveränderte Zertifikate aus certifi 2026.10.19 / Mozilla CA Store, MPL-2.0. Auswahl: DigiCert Global Root G2, USERTrust RSA Certification Authority, ISRG Root X1, Sectigo Public Server Authentication Root R46, USERTrust ECC Certification Authority, Sectigo Public Server Authentication Root E46. Lizenz: [CERTIFI-MPL-2.0.txt](licenses/CERTIFI-MPL-2.0.txt), Quelle: https://github.com/certifi/python-certifi.
 - `tests/vendor/linkedom-worker.mjs`: linkedom 0.18.15, MIT. Ursprung und npm-Integrität in `linkedom-source.json`, Lizenz daneben. Nur Hosttests, nicht auf dem Pico.
 - `tests/font8x8.bin`: MicroPython-framebuf-Schrift, aus der bestehenden Pico-Installation für Displaytests übernommen; MicroPython MIT-Lizenz beachten: https://github.com/micropython/micropython/blob/master/LICENSE.
 

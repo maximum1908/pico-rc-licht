@@ -1,6 +1,6 @@
 """Release identity, generated and signed with every application bundle."""
-VERSION = '2026.12.11.1'
-BUILD = 2026121101
+VERSION = '2026.12.11.2'
+BUILD = 2026121102
 TARGET = 'pico2w-rc-lcd13-gp0-4-1-pwm22-28-rx27-v1'
 MIN_RUNTIME = (1, 24, 0)
 REPOSITORY = 'maximum1908/pico-rc-licht'
