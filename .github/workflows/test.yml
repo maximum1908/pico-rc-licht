@@ -17,3 +17,13 @@ jobs:
       - run: python tools/bootstrap_defaults.py
       - run: python -B -m unittest discover -s tests -p 'test_*.py' -v
       - run: node tests/test_web.cjs
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: micropython/micropython
+          ref: 0fd6c573ea815774668bbb16b8e197c8822368b2
+          path: .micropython-test
+          persist-credentials: false
+      - name: Build MicroPython 1.29 host interpreter
+        run: make -C .micropython-test/ports/unix -j4 MICROPY_PY_SSL=0 MICROPY_PY_BTREE=0 MICROPY_PY_FFI=0 MICROPY_VFS_FAT=0 MICROPY_VFS_LFS1=0 MICROPY_VFS_LFS2=0 FROZEN_MANIFEST=
+      - name: Check actual MicroPython compatibility
+        run: .micropython-test/ports/unix/build-standard/micropython tests/micropython_smoke.py

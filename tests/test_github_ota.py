@@ -126,5 +126,14 @@ class SignedReleaseTests(unittest.TestCase):
    for i in range(99):manager._trial(20000+i)
    self.assertTrue(boot.trial);manager._trial(20100)
    self.assertFalse(boot.trial);self.assertEqual(boot.state()['release'],'test-release-2')
+ def test_optional_network_capability_failure_does_not_escape_into_lighting_loop(self):
+  manager=self.manager()
+  def unavailable(*args):raise AttributeError('TLS capability unavailable')
+  manager.fetcher=unavailable
+  manager.step(0)
+  self.assertEqual(manager.state,'error')
+  self.assertFalse(manager.maintenance)
+  self.assertIn('TLS capability',manager.error)
+  self.h.assert_original()
 
 if __name__=='__main__':unittest.main()

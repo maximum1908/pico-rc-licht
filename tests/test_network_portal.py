@@ -103,5 +103,14 @@ class ProfilesTests(unittest.TestCase):
   self.wifi.edit({'action':'save','ssid':'home','password':'very-secret'})
   self.wifi.step(0,radio_valid=True)
   self.assertFalse(any(c[0]=='connect' for c in self.calls))
+ def test_legacy_trial_reconnects_so_mac_can_confirm_without_usb(self):
+  self.wifi.edit({'action':'save','ssid':'home','password':'very-secret'})
+  self.wifi.step(0,radio_valid=False,maintenance=True)
+  self.assertFalse(any(c[0]=='connect' for c in self.calls))
+  self.wifi.request_scan(False)
+  with patch.object(self.mod.storage,'trial',True):
+   self.wifi.step(1,radio_valid=False,maintenance=True)
+  self.assertIn(('connect','home'),self.calls)
+  self.assertTrue(self.wifi.scan_pending)  # No scan while the test start runs.
 
 if __name__=='__main__':unittest.main()

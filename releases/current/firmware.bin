@@ -718,10 +718,10 @@ class Controller:
                     effect[2][led] = upper[led]
         return effect
 """Release identity, generated and signed with every application bundle."""
-VERSION = '2026.12.11.3'
-BUILD = 2026121103
+VERSION = '2026.12.11.5'
+BUILD = 2026121105
 TARGET = 'pico2w-rc-lcd13-gp0-4-1-pwm22-28-rx27-v1'
-MIN_RUNTIME = (1, 24, 0)
+MIN_RUNTIME = (1, 29, 0)
 REPOSITORY = 'maximum1908/pico-rc-licht'
 
 
@@ -970,7 +970,9 @@ class GitHubUpdater:
             self.manifest_bytes=bytearray()
             url='https://github.com/'+REPOSITORY+'/releases/latest/download/release.json'
             self.fetch=self.fetcher(url,dns,now,16384,self.manifest_bytes.extend)
-        except (OSError,ValueError,TypeError,KeyError,MemoryError) as exc:
+        except Exception as exc:
+            # Optional update networking must never stop the RC lighting loop.
+            # This includes a TLS capability missing from a runtime build.
             self.fail(str(exc) or 'Nicht genug Arbeitsspeicher fuer Update',now)
 <!doctype html>
 <html lang="de"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark"><title>RC-Licht</title>
@@ -3007,9 +3009,11 @@ class HomeWifi:
             self.error = 'Heim-WLAN nicht verfuegbar; Pico-Hotspot verwenden'
 
     def step(self, now, radio_valid=False, maintenance=False):
-        if self.sta is None or maintenance:
+        # A trial must regain the home WLAN so the Mac can confirm a migration.
+        # Downloads pause reconnection, but boot probation must not lock it out.
+        if self.sta is None or maintenance and not storage.trial:
             return
-        if self.scan_pending and not radio_valid:
+        if self.scan_pending and not radio_valid and not maintenance:
             # The RP2 scan API is synchronous; never run it during RC reception.
             # Normal sockets/connection attempts below remain nonblocking.
             self.scan_pending = False

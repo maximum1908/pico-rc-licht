@@ -106,9 +106,11 @@ class HomeWifi:
             self.error = 'Heim-WLAN nicht verfuegbar; Pico-Hotspot verwenden'
 
     def step(self, now, radio_valid=False, maintenance=False):
-        if self.sta is None or maintenance:
+        # A trial must regain the home WLAN so the Mac can confirm a migration.
+        # Downloads pause reconnection, but boot probation must not lock it out.
+        if self.sta is None or maintenance and not storage.trial:
             return
-        if self.scan_pending and not radio_valid:
+        if self.scan_pending and not radio_valid and not maintenance:
             # The RP2 scan API is synchronous; never run it during RC reception.
             # Normal sockets/connection attempts below remain nonblocking.
             self.scan_pending = False

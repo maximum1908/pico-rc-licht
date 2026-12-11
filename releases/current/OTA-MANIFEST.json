@@ -1,5 +1,5 @@
 {
-  "release": "2026.12.11.3",
+  "release": "2026.12.11.5",
   "files": [
     {
       "name": "buttons.py",
@@ -14,12 +14,12 @@
     {
       "name": "firmware_meta.py",
       "size": 434,
-      "sha256": "bce02765e915bdb55cb52285c34e31b5cccda42b963252c72f23d0b38320554c"
+      "sha256": "9bc134ac86bbe2549df3f4aa069704d491d6309058387dc090c337646c928c6e"
     },
     {
       "name": "github_update.py",
-      "size": 12200,
-      "sha256": "83babbd35b03adf3be80a26805cff6e1907c313ef33448a0a757591369157102"
+      "size": 12312,
+      "sha256": "1ff43ce7f8b83ba16f03a983b7348f9e4e0df6f7cc22957ee1cec10bc7bfb6f5"
     },
     {
       "name": "index.html",
@@ -98,8 +98,8 @@
     },
     {
       "name": "wifi.py",
-      "size": 11037,
-      "sha256": "e8bbb731c1a62759891f82786ba93235031259df5628d4416cdc4ae272ce848b"
+      "size": 11240,
+      "sha256": "205cef5bf323be513be0287d5451b8fea3e550530c446c0d7e4812164a5b97ae"
     }
   ]
 }

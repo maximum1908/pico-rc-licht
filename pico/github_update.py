@@ -238,5 +238,7 @@ class GitHubUpdater:
             self.manifest_bytes=bytearray()
             url='https://github.com/'+REPOSITORY+'/releases/latest/download/release.json'
             self.fetch=self.fetcher(url,dns,now,16384,self.manifest_bytes.extend)
-        except (OSError,ValueError,TypeError,KeyError,MemoryError) as exc:
+        except Exception as exc:
+            # Optional update networking must never stop the RC lighting loop.
+            # This includes a TLS capability missing from a runtime build.
             self.fail(str(exc) or 'Nicht genug Arbeitsspeicher fuer Update',now)

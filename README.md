@@ -47,6 +47,8 @@ node tests/test_web.cjs
 python3 -B tools/release.py verify --out releases/current
 ```
 
+GitHub prüft zusätzlich Signaturverifikation, Browseranfragen und WLAN-Verbindung im Teststart mit dem echten MicroPython-1.29-Interpreter. TLS und Hardware benötigen ergänzend den Gerätetest.
+
 Neue Versionen: [Veröffentlichungsablauf](docs/VEROEFFENTLICHUNG.md). Erstinstallation bzw. Umstieg von der vorhandenen WLAN-Version: [Installation und Wiederherstellung](docs/INSTALLATION.md). Sicherheitsmodell, Grenzen und Fremdkomponenten: [Technik](docs/TECHNIK.md).
 
 Persönliche Konfiguration, WLAN-Passwörter, Gerätesicherungen und private Signierschlüssel gehören nicht ins Repository. `tools/bootstrap_defaults.py` erzeugt fehlende, nicht persönliche Standarddateien, ohne bestehende Dateien zu überschreiben.

@@ -13,3 +13,4 @@ pico/wifi.json
 pico/config.json
 pico/secrets.py
 .DS_Store
+.micropython-test/
