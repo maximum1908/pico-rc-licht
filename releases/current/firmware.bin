@@ -718,8 +718,8 @@ class Controller:
                     effect[2][led] = upper[led]
         return effect
 """Release identity, generated and signed with every application bundle."""
-VERSION = '2026.12.11.2'
-BUILD = 2026121102
+VERSION = '2026.12.11.3'
+BUILD = 2026121103
 TARGET = 'pico2w-rc-lcd13-gp0-4-1-pwm22-28-rx27-v1'
 MIN_RUNTIME = (1, 24, 0)
 REPOSITORY = 'maximum1908/pico-rc-licht'
@@ -1187,7 +1187,8 @@ try:
 
     ap = None
     try:
-        # Open AP requested by the user; writes require separate HMAC authentication.
+        # Open AP requested by the user; browser writes use a local CSRF token.
+        # Privileged Mac maintenance keeps its separate HMAC authentication.
         ap = network.WLAN(network.AP_IF)
         ap.active(False)
         ap.config(essid=AP_SSID, security=0)

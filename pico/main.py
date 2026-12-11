@@ -63,7 +63,8 @@ try:
 
     ap = None
     try:
-        # Open AP requested by the user; writes require separate HMAC authentication.
+        # Open AP requested by the user; browser writes use a local CSRF token.
+        # Privileged Mac maintenance keeps its separate HMAC authentication.
         ap = network.WLAN(network.AP_IF)
         ap.active(False)
         ap.config(essid=AP_SSID, security=0)
