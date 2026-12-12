@@ -211,7 +211,7 @@ try:
     def browser_action(path, data):
         if remote and remote.maintenance and path != '/api/update/cancel':
             raise ValueError('Wartung laeuft; bitte warten')
-        if path in ('/api/config', '/api/brightness'):
+        if path in ('/api/config', '/api/brightness', '/api/preview'):
             changes, expected = data.get('changes'), data.get('expected')
             if (not isinstance(changes, dict) or not changes or not isinstance(expected, dict) or
                     set(changes) != set(expected) or any(key not in settings.SCHEMA for key in changes)):
@@ -220,6 +220,8 @@ try:
                 raise ValueError('Konflikt: Werte inzwischen am Display oder im Browser geaendert')
             if path == '/api/brightness':
                 preview_brightness(changes)
+            elif path == '/api/preview':
+                preview_display(changes)
             else:
                 preview_display(changes)
                 save_display(changes)

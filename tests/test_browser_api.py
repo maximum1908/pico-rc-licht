@@ -41,9 +41,11 @@ class BrowserApiTests(unittest.TestCase):
   self.assertEqual(self.send('/generate_204','GET')[0],'404 Not Found')
  def test_all_36_fields_fit_in_one_bounded_request(self):
   config={key:rule[0] for key,rule in settings.SCHEMA.items()}
-  response=self.send('/api/config',data={'changes':config,'expected':config})
-  self.assertEqual(response[0],'200 OK')
-  self.assertEqual(set(self.calls[-1][1]['changes']),set(config))
+  for path in ('/api/config','/api/preview'):
+   response=self.send(path,data={'changes':config,'expected':config})
+   self.assertEqual(response[0],'200 OK')
+   self.assertEqual(set(self.calls[-1][1]['changes']),set(config))
+   self.assertEqual(self.send(path,headers={'Origin':'https://evil.example'})[0],'403 Forbidden')
   with self.assertRaises(ValueError):self.send('/api/config',data={'excess':'x'*8192})
  def test_home_wlan_host_uses_interface_status_without_getsockname(self):
   self.handler.status=lambda:{'network':{'ip':'192.168.1.99'}}
@@ -72,6 +74,32 @@ class BrowserSettingsIntegrationTests(unittest.TestCase):
   tree=ast.parse((ROOT/'pico/main.py').read_text());funcs=[n for n in ast.walk(tree) if isinstance(n,ast.FunctionDef) and n.name in names]
   exec(compile(ast.Module(body=funcs,type_ignores=[]),'callbacks','exec'),self.ns)
   self.saved=saved
+ def test_all_settings_preview_changes_light_output_without_flash_or_switch_changes(self):
+  ctrl=self.ns['control'];cfg=self.ns['config'];saved=dict(self.ns['saved_config'])
+  channels=[992]*16
+  ctrl.receive('lq',100,0,cfg);ctrl.receive('rc',channels[:],0,cfg)
+  previous=ctrl.lights(0,cfg);armed=ctrl.armed[:]
+  changes=dict(cfg)
+  changes.update(white_level=102,indicator_tone=75,blink_period=750,kitt_wait_ms=3000,brake_level=128,police_pattern=1)
+  self.ns['browser_action']('/api/preview',{'changes':changes,'expected':dict(cfg)})
+  self.assertEqual(self.ns['config'],changes)
+  self.assertFalse(self.saved);self.assertEqual(self.ns['saved_config'],saved)
+  after=ctrl.lights(0,self.ns['config'])
+  self.assertNotEqual(previous,after);self.assertEqual(after[0][18],(102,102,102))
+  self.assertEqual(ctrl.channels,channels);self.assertEqual(ctrl.armed,armed)
+  self.assertTrue(ctrl.healthy(0))
+  self.ns['browser_action']('/api/config',{'changes':changes,'expected':changes})
+  self.assertEqual(self.saved[-1],changes)
+ def test_preview_rejects_stale_invalid_and_maintenance_requests_without_changes(self):
+  original=dict(self.ns['config']);action=self.ns['browser_action']
+  for data in ({'changes':{'blink_period':700},'expected':{'blink_period':900}},
+               {'changes':{'brake_full_pct':5},'expected':{'brake_full_pct':60}},
+               {'changes':{'unknown':1},'expected':{'unknown':0}}):
+   with self.assertRaises(ValueError):action('/api/preview',data)
+   self.assertEqual(self.ns['config'],original)
+  self.ns['remote']=types.SimpleNamespace(maintenance=True)
+  with self.assertRaises(ValueError):action('/api/preview',{'changes':{'blink_period':700},'expected':{'blink_period':500}})
+  self.assertFalse(self.saved);self.assertEqual(self.ns['config'],original)
  def test_partial_save_preserves_unrelated_display_edits_and_rejects_stale_draft(self):
   self.ns['config']['roof_max']=70;self.ns['saved_config']['roof_max']=70
   action=self.ns['browser_action'];action('/api/brightness',{'changes':{'front_max':40},'expected':{'front_max':25}})

@@ -87,7 +87,7 @@ class Web:
             from web_schema import schema
             self.reply('200 OK', {'pages':schema()})
         elif method == 'POST' and self.browser_action is not None and path in (
-                '/api/config','/api/brightness','/api/wifi/scan','/api/wifi/profiles',
+                '/api/config','/api/brightness','/api/preview','/api/wifi/scan','/api/wifi/profiles',
                 '/api/update/check','/api/update/install','/api/update/cancel','/api/time'):
             # Local UI CSRF protection. No CORS, no public lamp-switching route.
             # RP2/lwIP sockets do not implement getsockname(). Read the actual

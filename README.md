@@ -8,7 +8,7 @@ Mit dem offenen WLAN **Pico-RC-Licht** verbinden. Die WLAN-Anmeldeseite führt z
 
 Auf der Startseite stehen die empfangenen Schalterpositionen von CH7/CH9, die installierte Version, Updatehinweise und WLAN-Zugänge. „WLANs suchen“ zeigt verfügbare 2,4-GHz-Netze. Bis zu acht Zugänge können gespeichert, bevorzugt oder entfernt werden. Der Pico-Hotspot bleibt erhalten. WLAN-Suche und Installation sind bei eingeschalteter Fernsteuerung gesperrt.
 
-„Lichteinstellungen“ enthält alle **36 Werte der 18 Displayseiten**. Dach- und Fronthelligkeit werden beim Ändern sofort als Vorschau übernommen; „Einstellungen speichern“ sichert sie dauerhaft. Änderungen am Display und im Browser überschreiben nicht unbemerkt gleichzeitig bearbeitete Werte. Die Webseite schaltet keine Lampen direkt.
+„Lichteinstellungen“ enthält alle **36 Werte der 18 Displayseiten**. Alle gültigen Änderungen werden beim Ändern direkt als Vorschau übernommen; „Einstellungen speichern“ sichert sie dauerhaft. Änderungen am Display und im Browser überschreiben nicht unbemerkt gleichzeitig bearbeitete Werte. Die Webseite schaltet keine Lampen direkt.
 
 Die Displaybedienung bleibt erhalten: zwei Werte pro Seite, A/B für Plus/Minus oben, X/Y für Plus/Minus unten; Joystick zum Blättern, kein Druck erforderlich. Helligkeit in 5-Prozent-Schritten, automatisches Speichern und Rückkehr zur ersten Seite nach 20 Sekunden.
 
@@ -51,7 +51,9 @@ GitHub prüft zusätzlich Signaturverifikation, Browseranfragen und WLAN-Verbind
 
 **Version 2026.12.12.1 behebt den Absturz beim Blinken im Polizeimodus:** Ein unter MicroPython nicht unterstützter `slice(...)`-Aufruf wurde ersetzt. Der Fehler wurde mit dem echten MicroPython-Interpreter reproduziert; der neue Test prüft beide Muster, Blinkrichtungen, Frontband-Ausrichtungen und Bremslichtkombinationen.
 
-**Prüfstatus:** Die lokalen Softwaretests sind bestanden. Der vollständige GitHub-Updateablauf und die Korrekturen auf der RP2-Hardware sind noch nicht abschließend geprüft; die Gerätearbeiten sind pausiert. Details: [Prüfstatus](docs/PRUEFSTATUS.md).
+**Version 2026.12.12.2 erweitert die Live-Vorschau auf alle 36 Einstellungen.** Die Werte wirken direkt, ohne die Schalterpositionen zu verändern; dauerhaft gespeichert wird über „Einstellungen speichern“.
+
+**Prüfstatus:** Die lokalen Softwaretests sind bestanden. Die Prüfung des vollständigen GitHub-Updateablaufs und der Anzeige auf der RP2-Hardware wird separat dokumentiert. Details: [Prüfstatus](docs/PRUEFSTATUS.md).
 
 Neue Versionen: [Veröffentlichungsablauf](docs/VEROEFFENTLICHUNG.md). Erstinstallation bzw. Umstieg von der vorhandenen WLAN-Version: [Installation und Wiederherstellung](docs/INSTALLATION.md). Sicherheitsmodell, Grenzen und Fremdkomponenten: [Technik](docs/TECHNIK.md).
 

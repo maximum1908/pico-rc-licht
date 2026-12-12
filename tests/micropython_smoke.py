@@ -87,9 +87,10 @@ app = web.Web(lambda:{'ok':True}, lambda x:None, lambda x:None,
 app.client = Socket()
 config = {key:rule[0] for key,rule in SCHEMA.items()}
 body = json.dumps({'changes':config,'expected':config}).encode()
-app.rx = bytearray(('POST /api/config HTTP/1.1\r\nHost: 192.168.4.1\r\n'
-    'X-Config-Token: '+app.token+'\r\nContent-Type: application/json\r\n'
-    'Content-Length: '+str(len(body))+'\r\n\r\n').encode()+body)
-app.request()
-assert app.tx.startswith(b'HTTP/1.1 200 OK') and len(calls[0]['changes']) == 36
-print('MICROPYTHON PASS:', release['release'], 'police + turn, RSA, corrupt signature, HTTP framing, 36-field browser save, trial WLAN reconnection')
+for path in ('/api/preview', '/api/config'):
+    app.rx = bytearray(('POST '+path+' HTTP/1.1\r\nHost: 192.168.4.1\r\n'
+        'X-Config-Token: '+app.token+'\r\nContent-Type: application/json\r\n'
+        'Content-Length: '+str(len(body))+'\r\n\r\n').encode()+body)
+    app.request()
+    assert app.tx.startswith(b'HTTP/1.1 200 OK') and len(calls[-1]['changes']) == 36
+print('MICROPYTHON PASS:', release['release'], 'police + turn, RSA, corrupt signature, HTTP framing, 36-field live preview + save, trial WLAN reconnection')

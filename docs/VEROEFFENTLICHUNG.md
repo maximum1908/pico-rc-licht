@@ -6,7 +6,7 @@ Der private RSA-Signierschlüssel liegt ausschließlich unter `private/release-s
 2. Versionsnummer erhöhen: Format `YYYY.MM.DD.N`, mit `N` von 1 bis 99. Beispiel für eine Folgeversion:
 
    ```sh
-   python3 tools/prepare_release.py 2026.12.12.2 --notes docs/RELEASE-NOTES.md
+   python3 tools/prepare_release.py 2026.12.12.3 --notes docs/RELEASE-NOTES.md
    python3 -B -m unittest discover -s tests -p 'test_*.py'
    node tests/test_web.cjs
    python3 -B tools/release.py verify --out releases/current

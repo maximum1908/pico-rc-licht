@@ -1,5 +1,5 @@
 {
-  "release": "2026.12.12.1",
+  "release": "2026.12.12.2",
   "files": [
     {
       "name": "buttons.py",
@@ -14,7 +14,7 @@
     {
       "name": "firmware_meta.py",
       "size": 434,
-      "sha256": "6e42e80d08ffd153a56c66e56a717c6b9b222ad3828edaef94a9b04451420d91"
+      "sha256": "0845af42708ae04f007486da1c2b14081400b0e9969946b2b27ae156e6273275"
     },
     {
       "name": "github_update.py",
@@ -23,8 +23,8 @@
     },
     {
       "name": "index.html",
-      "size": 19754,
-      "sha256": "6c872f10af57b8f085fd787869f37df662b4e522b56fd7b4bb931b14a9663caa"
+      "size": 19743,
+      "sha256": "a8e895b4dcfd3e75f09e48cd7d2f64f9ca46ea73d48ad0b0210f57eb07e8bd1d"
     },
     {
       "name": "lcd.py",
@@ -33,8 +33,8 @@
     },
     {
       "name": "main.py",
-      "size": 13939,
-      "sha256": "b6de0651fc66ffe607690e7f395eb912baa9775ec133c3ee551dc0c5e0e2cda8"
+      "size": 14037,
+      "sha256": "1cd6e240db4ff57b9b64c45f7bd8ee28e088d9483890378616c9ea52885a1514"
     },
     {
       "name": "menu.py",
@@ -88,8 +88,8 @@
     },
     {
       "name": "web.py",
-      "size": 9067,
-      "sha256": "a208f520cf64cfff6bb64422ea53a7e9ef4519d4d88d85f423e510174b2dc601"
+      "size": 9082,
+      "sha256": "9dd44b4319fbd988ae447ff7fe8fc780cdf3329c71c78ebe73d23b08b24cb34b"
     },
     {
       "name": "web_schema.py",
