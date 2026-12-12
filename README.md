@@ -49,7 +49,9 @@ python3 -B tools/release.py verify --out releases/current
 
 GitHub prüft zusätzlich Signaturverifikation, Browseranfragen und WLAN-Verbindung im Teststart mit dem echten MicroPython-1.29-Interpreter. TLS und Hardware benötigen ergänzend den Gerätetest.
 
-**Prüfstatus von 2026.12.11.7:** Die lokalen Softwaretests sind bestanden. Der vollständige GitHub-Updateablauf auf einem Pico und die Web-Korrektur auf der RP2-Hardware sind noch nicht abschließend geprüft; die Gerätearbeiten sind pausiert. Details: [Prüfstatus](docs/PRUEFSTATUS.md).
+**Version 2026.12.12.1 behebt den Absturz beim Blinken im Polizeimodus:** Ein unter MicroPython nicht unterstützter `slice(...)`-Aufruf wurde ersetzt. Der Fehler wurde mit dem echten MicroPython-Interpreter reproduziert; der neue Test prüft beide Muster, Blinkrichtungen, Frontband-Ausrichtungen und Bremslichtkombinationen.
+
+**Prüfstatus:** Die lokalen Softwaretests sind bestanden. Der vollständige GitHub-Updateablauf und die Korrekturen auf der RP2-Hardware sind noch nicht abschließend geprüft; die Gerätearbeiten sind pausiert. Details: [Prüfstatus](docs/PRUEFSTATUS.md).
 
 Neue Versionen: [Veröffentlichungsablauf](docs/VEROEFFENTLICHUNG.md). Erstinstallation bzw. Umstieg von der vorhandenen WLAN-Version: [Installation und Wiederherstellung](docs/INSTALLATION.md). Sicherheitsmodell, Grenzen und Fremdkomponenten: [Technik](docs/TECHNIK.md).
 

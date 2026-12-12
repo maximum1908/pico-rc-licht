@@ -618,8 +618,11 @@ class Controller:
             effect[2][8:17] = upper[8:17]
         for index in ((0,) if turn_side == -1 else (1,) if turn_side == 1 else ()):
             physical_left = (index == 0) != bool(c['front_reversed'])
-            segment = slice(0, 6) if physical_left else slice(31, 37)
-            effect[0][segment] = normal[0][segment]
+            # MicroPython supports a[b:c], but not constructing slice(a, b).
+            # Copy the six indicator LEDs without allocating a slice object.
+            start = 0 if physical_left else 31
+            for led in range(start, start + 6):
+                effect[0][led] = normal[0][led]
             for group in LOWER_GROUPS[index]:
                 for led in group:
                     effect[1][led] = lower[led]

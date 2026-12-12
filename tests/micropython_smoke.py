@@ -2,6 +2,9 @@
 import sys, os, json
 root = os.getcwd()
 sys.path.insert(0, root + '/pico')
+sys.path.insert(0, root + '/tests')
+from police_turn_regression import run as police_turn_regression
+assert police_turn_regression() == 2400
 from release_verify import verify_envelope
 from release_key import PUBLIC_KEY
 from firmware_meta import TARGET
@@ -89,4 +92,4 @@ app.rx = bytearray(('POST /api/config HTTP/1.1\r\nHost: 192.168.4.1\r\n'
     'Content-Length: '+str(len(body))+'\r\n\r\n').encode()+body)
 app.request()
 assert app.tx.startswith(b'HTTP/1.1 200 OK') and len(calls[0]['changes']) == 36
-print('MICROPYTHON PASS:', release['release'], 'RSA, corrupt signature, HTTP framing, 36-field browser save, trial WLAN reconnection')
+print('MICROPYTHON PASS:', release['release'], 'police + turn, RSA, corrupt signature, HTTP framing, 36-field browser save, trial WLAN reconnection')

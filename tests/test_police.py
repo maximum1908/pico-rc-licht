@@ -11,6 +11,10 @@ import settings
 
 
 class PoliceTests(unittest.TestCase):
+    def test_police_turn_runtime_regression(self):
+        from police_turn_regression import run
+        self.assertEqual(run(), 2400)
+
     def setUp(self):
         self.config = json.loads((ROOT / 'config.json').read_text())
         self.config['startup_show'] = 0

@@ -1,5 +1,5 @@
 {
-  "release": "2026.12.11.7",
+  "release": "2026.12.12.1",
   "files": [
     {
       "name": "buttons.py",
@@ -8,13 +8,13 @@
     },
     {
       "name": "core.py",
-      "size": 27174,
-      "sha256": "656715a344e00eaeabb91630802f12bf1489e05290d2ffd4f512b506025c6d7f"
+      "size": 27349,
+      "sha256": "3cbbbbb61772463a1a96acbf57c72b545853a051b59bf185e7bfbcee2dc00280"
     },
     {
       "name": "firmware_meta.py",
       "size": 434,
-      "sha256": "e11ae68a4832db00aeea2929a232205905def94c0bd049b1837f4e5b52cfee6a"
+      "sha256": "6e42e80d08ffd153a56c66e56a717c6b9b222ad3828edaef94a9b04451420d91"
     },
     {
       "name": "github_update.py",

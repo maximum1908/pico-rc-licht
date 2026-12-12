@@ -1,10 +1,11 @@
-# Prüfstatus – 2026.12.11.7
+# Prüfstatus – 2026.12.12.1
 
 Die Software und der Veröffentlichungsablauf sind vorbereitet. Die Arbeit am Fahrzeug ist auf Wunsch pausiert; diese Version wurde nicht auf den Pico übertragen.
 
 ## Auf dem Entwicklungsrechner geprüft
 
-- 177 automatisierte Python-Tests, unter anderem Signaturprüfung, Gerätekompatibilität, Wiederherstellung, WLAN-Profile und Browser-API.
+- 178 automatisierte Python-Tests, unter anderem Signaturprüfung, Gerätekompatibilität, Wiederherstellung, WLAN-Profile und Browser-API.
+- Der gemeldete Absturz beim Blinken im Polizeimodus wurde vor der Korrektur im echten MicroPython-Interpreter reproduziert: `TypeError: can't create 'slice' instances`. Nach der Korrektur bestehen 2400 simulierte Lichtzyklen für USA/Österreich, beide Blinkrichtungen, beide Frontband-Ausrichtungen, alle CH7-Stufen, mit und ohne Bremse. Anschließende Empfangs- und PWM-Kommandos werden ebenfalls geprüft. Dieser Test läuft auch in GitHub Actions unter MicroPython.
 - Kompatibilitätsprüfung mit dem echten MicroPython-1.29-Unix-Interpreter: RSA-Prüfung, HTTP-Verarbeitung, Browseranfragen und WLAN-Verbindung im Teststart. Der Unix-Test ersetzt keinen RP2-Hardwaretest.
 - Browser-Tests für alle 36 Einstellungen, Vorschau und Speichern, konkurrierende Displayänderungen, WLAN-Eingaben und Updatebestätigung.
 - Lokale Ansicht der Webseite mit einer ausdrücklich gekennzeichneten Testumgebung ohne Fahrzeugzugriff.
@@ -14,6 +15,7 @@ Die GitHub-Actions-Läufe am jeweiligen Release-Commit dokumentieren zusätzlich
 
 ## Noch auf einem funktionsfähigen Gerät zu prüfen
 
+- Polizeimodus und Blinker mit realem CRSF-Empfang und angeschlossenen LED-Leisten.
 - Web-Einstellungen auf RP2 einschließlich der Korrektur für die dort nicht vorhandene Socket-Methode `getsockname()`.
 - Netzwerkzeit bzw. Browser-Zeitübernahme und HTTPS-Verbindung zu GitHub unter MicroPython auf dem Pico.
 - Vollständiges Update aus einem GitHub Release: Anzeige, Bestätigung, Download, Neustart und Bestätigung des Teststarts; anschließend Einstellungen vergleichen.
