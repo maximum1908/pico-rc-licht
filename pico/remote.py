@@ -34,9 +34,10 @@ def revision(config):
 
 
 class Remote:
-    def __init__(self, status, save, preview, device_id, now, demo=None, busy=None):
+    def __init__(self, status, save, preview, device_id, now, demo=None, busy=None, display=None):
         self.get_status, self.save, self.preview = status, save, preview
         self.demo = demo
+        self.display = display
         self.external_busy = busy
         self.device_id = device_id
         self.started = now
@@ -141,6 +142,12 @@ class Remote:
                 if not isinstance(changes, dict) or not changes:
                     raise ValueError('Keine Aenderungen')
                 (self.save if path == '/admin/config' else self.preview)(changes)
+            elif path == '/admin/display':
+                if self.display is None or set(data) != {'action'} or data['action'] not in ('test','normal'):
+                    raise ValueError('Ungueltiger Displaytest')
+                if self.maintenance or status['valid']:
+                    raise ValueError('Displaytest nur mit ausgeschaltetem Sender ohne Wartung')
+                self.display(data['action'])
             elif path == '/admin/light-demo':
                 if self.demo is None or set(data) != {'action'} or data['action'] not in ('start', 'stop'):
                     raise ValueError('Ungueltige Lichtvorfuehrung')

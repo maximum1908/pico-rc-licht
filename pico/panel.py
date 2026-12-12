@@ -179,8 +179,32 @@ class Panel:
         self.last_input = None
         self.input_state = (False,) * 8
         self.input_blocked = False
+        self.test_at = None
+
+    def display_test(self, now):
+        self.lcd.reset_display(1_000_000)
+        self.lcd.fill(BG)
+        self.lcd.big_text('DISPLAY TEST', 24, 16, WHITE, 2)
+        for i, color in enumerate((rgb(255,0,0), rgb(0,255,0), rgb(0,0,255))):
+            self.lcd.fill_rect(i * 80, 60, 80, 110, color)
+        self.lcd.big_text('ROT GRUEN BLAU', 8, 192, WHITE, 2)
+        self.lcd.big_text('Nur Display - 60 s', 44, 222, WHITE)
+        self.test_at = now
+        self.lcd.start()
+
+    def stop_test(self):
+        self.test_at = None
+        self.lcd.configure_bus(30_000_000)
+        self.lcd.row = 240
+        self.signature = None
 
     def step(self, now, state, preview, save, save_display):
+        if self.test_at is not None:
+            if state['valid'] or state.get('maintenance') or ticks_diff(now,self.test_at) >= 60000:
+                self.stop_test()
+            else:
+                self.lcd.flush_step()
+                return
         if state.get('maintenance'):
             self.buttons = Buttons()
             self.navigation = Joystick()

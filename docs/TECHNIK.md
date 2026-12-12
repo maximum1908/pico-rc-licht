@@ -23,3 +23,6 @@ Captive DNS hört ausschließlich am Hotspot und beantwortet nur lokale Hotspot-
 - `tests/font8x8.bin`: MicroPython-framebuf-Schrift, aus der bestehenden Pico-Installation für Displaytests übernommen; MicroPython MIT-Lizenz: [MICROPYTHON.txt](licenses/MICROPYTHON.txt), Quelle: https://github.com/micropython/micropython/blob/master/LICENSE.
 
 Referenzen: https://www.rfc-editor.org/rfc/rfc8017, https://docs.micropython.org/en/latest/library/ssl.html, https://docs.github.com/en/repositories/releasing-projects-on-github/about-releases.
+
+
+Die authentifizierte Wartungsroute `/admin/display` erlaubt ausschließlich `test` und `normal`. Der Displaytest ist auf 60 Sekunden begrenzt, blockiert bei RC-Empfang bzw. Updates und ändert weder Lampenschalter noch gespeicherte Einstellungen. SPI kehrt beim Ende auf den normalen Takt zurück; das Bild des angeschlossenen Displays kann mangels Rückkanal nicht elektronisch bestätigt werden.

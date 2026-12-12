@@ -113,6 +113,19 @@ class WlanTests(unittest.TestCase):
             with self.assertRaises(client_module.RemoteError):self.post('/admin/light-demo',data)
         self.assertEqual(calls,['start','stop'])
 
+    def test_display_test_requires_auth_and_idle_and_never_writes_settings(self):
+        calls=[];self.remote.display=calls.append
+        code,_=self.remote.handle('POST','/admin/display',b'{"action":"test"}',{},0)
+        self.assertTrue(code.startswith('403'));self.assertFalse(calls)
+        self.post('/admin/display',{'action':'test'})
+        self.post('/admin/display',{'action':'normal'})
+        self.assertEqual(calls,['test','normal']);self.assertFalse(self.saves)
+        self.valid=True
+        with self.assertRaises(client_module.RemoteError):self.post('/admin/display',{'action':'test'})
+        self.valid=False;self.post('/admin/begin',self.manifest)
+        with self.assertRaises(client_module.RemoteError):self.post('/admin/display',{'action':'test'})
+        self.assertEqual(calls,['test','normal']);self.assertFalse(self.saves)
+
     def test_light_demo_start_is_rejected_during_reception_failure_or_update(self):
         calls=[];self.remote.demo=calls.append
         for field in ('valid','error','display_failed'):

@@ -1,5 +1,5 @@
 {
-  "release": "2026.12.12.2",
+  "release": "2026.12.12.3",
   "files": [
     {
       "name": "buttons.py",
@@ -14,7 +14,7 @@
     {
       "name": "firmware_meta.py",
       "size": 434,
-      "sha256": "0845af42708ae04f007486da1c2b14081400b0e9969946b2b27ae156e6273275"
+      "sha256": "1e44f4d8e6ff9f4b55fd9c130e1c2922c0d82ea2fa1d0a540c5cd9cf7473c6cf"
     },
     {
       "name": "github_update.py",
@@ -28,13 +28,13 @@
     },
     {
       "name": "lcd.py",
-      "size": 3271,
-      "sha256": "4f0099c8ec9795e622c22a5c89708e0e37facbfc5c730f4fcd6944d15805e437"
+      "size": 3433,
+      "sha256": "da571347f517e4cb423139bd1f3aba5c014c96cac23e24deeb1397801c1bbfda"
     },
     {
       "name": "main.py",
-      "size": 14037,
-      "sha256": "1cd6e240db4ff57b9b64c45f7bd8ee28e088d9483890378616c9ea52885a1514"
+      "size": 15137,
+      "sha256": "7746127ad54de066a4867701f7f460512624831d2baa530d89404928c71334f4"
     },
     {
       "name": "menu.py",
@@ -48,8 +48,8 @@
     },
     {
       "name": "panel.py",
-      "size": 12267,
-      "sha256": "b509d72a19400b74f6b08f9d9b8ff308403173e594380e54394437126e225ee7"
+      "size": 13176,
+      "sha256": "daa8e1be0f4a411be75e0c0b527f800af933a4bf4aa63bcc346873c06bb3c793"
     },
     {
       "name": "pins.py",
@@ -73,8 +73,8 @@
     },
     {
       "name": "remote.py",
-      "size": 13443,
-      "sha256": "b620b7e682c12648368f2a0737ec244aab11e49286dc39695301d2410c30964f"
+      "size": 13903,
+      "sha256": "5588f3d3790497a561b4213716db217529907fb50b279c350f14eca9bce07627"
     },
     {
       "name": "settings.py",

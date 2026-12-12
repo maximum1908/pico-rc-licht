@@ -125,6 +125,12 @@ class PanelTests(unittest.TestCase):
             def value(self):return not self.held
         class LCD:
             row=240
+            rate=30_000_000
+            def reset_display(self,rate):self.rate=rate
+            def configure_bus(self,rate):self.rate=rate
+            def fill(self,*args):pass
+            def big_text(self,*args):pass
+            def fill_rect(self,*args):pass
             def start(self):pass
             def flush_step(self):pass
         p=module.Panel.__new__(module.Panel)
@@ -132,11 +138,25 @@ class PanelTests(unittest.TestCase):
         p.navigation,p.buttons,p.menu,p.autosave=Joystick(),Buttons(),Menu(),AutoSave()
         p.last_draw=p.signature=p.had_fault=None;p.lcd=LCD();p.signal_dismissed=False
         p.last_input=None;p.input_state=(False,)*8;p.input_blocked=False
+        p.test_at=None
         state=dict(config=config(),valid=True,switches={},dirty=False)
         previews=[];saves=[]
         def preview(data):previews.append(dict(data));state['config'].update(data)
         def tick(t):p.step(t,state,preview,saves.append,saves.append)
         return module,p,state,previews,saves,views,tick
+
+    def test_display_pattern_times_out_and_yields_to_receiver_or_maintenance(self):
+        for reason in ('timeout','receiver','maintenance'):
+            _,p,state,previews,saves,views,tick=self.make_panel();state['valid']=False
+            before=dict(state['config']);p.display_test(100)
+            tick(59999);self.assertIsNotNone(p.test_at);self.assertEqual(p.lcd.rate,1_000_000)
+            self.assertFalse(views)
+            if reason=='receiver':state['valid']=True
+            if reason=='maintenance':state['maintenance']=True
+            tick(60100 if reason=='timeout' else 60000)
+            self.assertIsNone(p.test_at);self.assertEqual(p.lcd.rate,30_000_000)
+            self.assertTrue(views);self.assertFalse(previews);self.assertFalse(saves)
+            self.assertEqual(state['config'],before)
 
     def tap(self,keys,index,tick,t):
         keys[index].held=True;tick(t);tick(t+40)

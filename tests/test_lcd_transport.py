@@ -41,4 +41,12 @@ class Tests(unittest.TestCase):
   self.assertEqual(rgb(255,0,0),0x00f8)
   self.assertEqual(rgb(0,255,0),0xe007)
   self.assertEqual(rgb(0,0,255),0x1f00)
+ def test_diagnostic_reset_reuses_buffer_and_keeps_dc_as_gpio(self):
+  lcd=LCD();buffer=lcd.buffer
+  lcd.reset_display(1_000_000)
+  self.assertIs(lcd.buffer,buffer);self.assertEqual(Pin.functions[8],'gpio')
+  self.assertIsNone(lcd.spi.miso);self.assertEqual(lcd.bl.value,0)
+  lcd.start()
+  for _ in range(15):lcd.flush_step()
+  self.assertEqual(lcd.bl.value,1)
 if __name__=='__main__':unittest.main()

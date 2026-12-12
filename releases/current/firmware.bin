@@ -721,8 +721,8 @@ class Controller:
                     effect[2][led] = upper[led]
         return effect
 """Release identity, generated and signed with every application bundle."""
-VERSION = '2026.12.12.2'
-BUILD = 2026121202
+VERSION = '2026.12.12.3'
+BUILD = 2026121203
 TARGET = 'pico2w-rc-lcd13-gp0-4-1-pwm22-28-rx27-v1'
 MIN_RUNTIME = (1, 29, 0)
 REPOSITORY = 'maximum1908/pico-rc-licht'
@@ -1071,15 +1071,21 @@ class LCD(framebuf.FrameBuffer):
         self.cs = Pin(pins.LCD_CS, Pin.OUT, value=1)
         self.dc = Pin(pins.LCD_DC, Pin.OUT, value=0)
         self.rst = Pin(pins.LCD_RST, Pin.OUT, value=1)
-        # SPI1 otherwise claims its default MISO pin GP8, which is LCD DC.
-        # This display is write-only: leave MISO explicitly disconnected.
-        self.spi = SPI(1, baudrate=30_000_000, polarity=0, phase=0,
-                       sck=Pin(pins.LCD_SCK), mosi=Pin(pins.LCD_MOSI),
-                       miso=None)
         self.buffer = bytearray(240 * 240 * 2)
         self.view = memoryview(self.buffer)
         super().__init__(self.buffer, 240, 240, framebuf.RGB565)
         self.glyph = framebuf.FrameBuffer(bytearray(8), 8, 8, framebuf.MONO_HLSB)
+        self.reset_display()
+
+    def configure_bus(self, baudrate):
+        # SPI1's default MISO is GP8, used here as LCD DC. Keep it disconnected.
+        self.spi = SPI(1, baudrate=baudrate, polarity=0, phase=0,
+                       sck=Pin(pins.LCD_SCK), mosi=Pin(pins.LCD_MOSI), miso=None)
+
+    def reset_display(self, baudrate=30_000_000):
+        # Reuse the framebuffer; a diagnostic reset must not allocate another.
+        self.bl(0)
+        self.configure_bus(baudrate)
         self.rst(0)
         time.sleep_ms(20)
         self.rst(1)
@@ -1189,12 +1195,14 @@ try:
     captive = None
     panel = None
     display_failed = False
+    display_error = None
     try:
         from panel import Panel
         panel = Panel()
     except Exception as exc:
         print('DISPLAY:', repr(exc))
         display_failed = True
+        display_error = repr(exc)
     config = settings.load()
     saved_config = dict(config)
     if settings.LOAD_ERROR:
@@ -1237,7 +1245,14 @@ try:
         actual = lamp_duties()
         for i, name in enumerate(('roof', 'front')):
             switches[name]['pwm_percent'] = round(actual[i] * 100 / 65535, 1)
+        import gc
         return {'error': error, 'display_failed': display_failed,
+                'display': {'initialized': panel is not None, 'error': display_error,
+                    'backlight': panel.lcd.bl.value() if panel else None,
+                    'row': panel.lcd.row if panel else None,
+                    'test_active': panel.test_at is not None if panel else False,
+                    'spi': str(panel.lcd.spi) if panel else None},
+                'free_memory': gc.mem_free(),
                 'uptime_ms': now,
                 'receiver': {'model': pins.RECEIVER, 'rx_gpio': pins.RX, 'baudrate': pins.CRSF_BAUD,
                     'uart_overflows': uart_overflows,
@@ -1285,6 +1300,20 @@ try:
             light_demo.stop()
         elif action == 'start':
             light_demo.start(time.ticks_ms(), config)
+
+    def display_action(action):
+        global display_failed, display_error
+        if panel is None:
+            raise ValueError('Display nicht initialisiert: '+str(display_error))
+        try:
+            if action == 'test':panel.display_test(time.ticks_ms())
+            else:panel.stop_test()
+            display_failed = False
+            display_error = None
+        except Exception as exc:
+            display_error = repr(exc)
+            display_failed = True
+            raise ValueError('Displaytest fehlgeschlagen: '+display_error)
 
     def preview_brightness(data):
         if not isinstance(data, dict) or not data or any(
@@ -1397,7 +1426,7 @@ try:
     try:
         if ap is not None and ap.active():
             remote = Remote(status, save_config, preview_brightness, device_id, time.ticks_ms(),
-                            demonstrate, lambda: updater.maintenance)
+                            demonstrate, lambda: updater.maintenance, display_action)
             web = Web(status, save_config, preview_brightness, remote, browser_action)
     except Exception as exc:
         error = ('WEB-FEHLER', 'Webseite nicht verfuegbar', 'Neustart erforderlich')
@@ -1450,6 +1479,7 @@ try:
                 print('DISPLAY:', repr(exc))
                 panel = None
                 display_failed = True
+                display_error = repr(exc)
         updater.step(time.ticks_ms())
         home_wifi.step(time.ticks_ms(), control.healthy(time.ticks_ms()),
                        remote.maintenance if remote else update_boot.trial)
@@ -2133,8 +2163,32 @@ class Panel:
         self.last_input = None
         self.input_state = (False,) * 8
         self.input_blocked = False
+        self.test_at = None
+
+    def display_test(self, now):
+        self.lcd.reset_display(1_000_000)
+        self.lcd.fill(BG)
+        self.lcd.big_text('DISPLAY TEST', 24, 16, WHITE, 2)
+        for i, color in enumerate((rgb(255,0,0), rgb(0,255,0), rgb(0,0,255))):
+            self.lcd.fill_rect(i * 80, 60, 80, 110, color)
+        self.lcd.big_text('ROT GRUEN BLAU', 8, 192, WHITE, 2)
+        self.lcd.big_text('Nur Display - 60 s', 44, 222, WHITE)
+        self.test_at = now
+        self.lcd.start()
+
+    def stop_test(self):
+        self.test_at = None
+        self.lcd.configure_bus(30_000_000)
+        self.lcd.row = 240
+        self.signature = None
 
     def step(self, now, state, preview, save, save_display):
+        if self.test_at is not None:
+            if state['valid'] or state.get('maintenance') or ticks_diff(now,self.test_at) >= 60000:
+                self.stop_test()
+            else:
+                self.lcd.flush_step()
+                return
         if state.get('maintenance'):
             self.buttons = Buttons()
             self.navigation = Joystick()
@@ -2411,9 +2465,10 @@ def revision(config):
 
 
 class Remote:
-    def __init__(self, status, save, preview, device_id, now, demo=None, busy=None):
+    def __init__(self, status, save, preview, device_id, now, demo=None, busy=None, display=None):
         self.get_status, self.save, self.preview = status, save, preview
         self.demo = demo
+        self.display = display
         self.external_busy = busy
         self.device_id = device_id
         self.started = now
@@ -2518,6 +2573,12 @@ class Remote:
                 if not isinstance(changes, dict) or not changes:
                     raise ValueError('Keine Aenderungen')
                 (self.save if path == '/admin/config' else self.preview)(changes)
+            elif path == '/admin/display':
+                if self.display is None or set(data) != {'action'} or data['action'] not in ('test','normal'):
+                    raise ValueError('Ungueltiger Displaytest')
+                if self.maintenance or status['valid']:
+                    raise ValueError('Displaytest nur mit ausgeschaltetem Sender ohne Wartung')
+                self.display(data['action'])
             elif path == '/admin/light-demo':
                 if self.demo is None or set(data) != {'action'} or data['action'] not in ('start', 'stop'):
                     raise ValueError('Ungueltige Lichtvorfuehrung')

@@ -39,12 +39,14 @@ try:
     captive = None
     panel = None
     display_failed = False
+    display_error = None
     try:
         from panel import Panel
         panel = Panel()
     except Exception as exc:
         print('DISPLAY:', repr(exc))
         display_failed = True
+        display_error = repr(exc)
     config = settings.load()
     saved_config = dict(config)
     if settings.LOAD_ERROR:
@@ -87,7 +89,14 @@ try:
         actual = lamp_duties()
         for i, name in enumerate(('roof', 'front')):
             switches[name]['pwm_percent'] = round(actual[i] * 100 / 65535, 1)
+        import gc
         return {'error': error, 'display_failed': display_failed,
+                'display': {'initialized': panel is not None, 'error': display_error,
+                    'backlight': panel.lcd.bl.value() if panel else None,
+                    'row': panel.lcd.row if panel else None,
+                    'test_active': panel.test_at is not None if panel else False,
+                    'spi': str(panel.lcd.spi) if panel else None},
+                'free_memory': gc.mem_free(),
                 'uptime_ms': now,
                 'receiver': {'model': pins.RECEIVER, 'rx_gpio': pins.RX, 'baudrate': pins.CRSF_BAUD,
                     'uart_overflows': uart_overflows,
@@ -135,6 +144,20 @@ try:
             light_demo.stop()
         elif action == 'start':
             light_demo.start(time.ticks_ms(), config)
+
+    def display_action(action):
+        global display_failed, display_error
+        if panel is None:
+            raise ValueError('Display nicht initialisiert: '+str(display_error))
+        try:
+            if action == 'test':panel.display_test(time.ticks_ms())
+            else:panel.stop_test()
+            display_failed = False
+            display_error = None
+        except Exception as exc:
+            display_error = repr(exc)
+            display_failed = True
+            raise ValueError('Displaytest fehlgeschlagen: '+display_error)
 
     def preview_brightness(data):
         if not isinstance(data, dict) or not data or any(
@@ -247,7 +270,7 @@ try:
     try:
         if ap is not None and ap.active():
             remote = Remote(status, save_config, preview_brightness, device_id, time.ticks_ms(),
-                            demonstrate, lambda: updater.maintenance)
+                            demonstrate, lambda: updater.maintenance, display_action)
             web = Web(status, save_config, preview_brightness, remote, browser_action)
     except Exception as exc:
         error = ('WEB-FEHLER', 'Webseite nicht verfuegbar', 'Neustart erforderlich')
@@ -300,6 +323,7 @@ try:
                 print('DISPLAY:', repr(exc))
                 panel = None
                 display_failed = True
+                display_error = repr(exc)
         updater.step(time.ticks_ms())
         home_wifi.step(time.ticks_ms(), control.healthy(time.ticks_ms()),
                        remote.maintenance if remote else update_boot.trial)

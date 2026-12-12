@@ -19,15 +19,21 @@ class LCD(framebuf.FrameBuffer):
         self.cs = Pin(pins.LCD_CS, Pin.OUT, value=1)
         self.dc = Pin(pins.LCD_DC, Pin.OUT, value=0)
         self.rst = Pin(pins.LCD_RST, Pin.OUT, value=1)
-        # SPI1 otherwise claims its default MISO pin GP8, which is LCD DC.
-        # This display is write-only: leave MISO explicitly disconnected.
-        self.spi = SPI(1, baudrate=30_000_000, polarity=0, phase=0,
-                       sck=Pin(pins.LCD_SCK), mosi=Pin(pins.LCD_MOSI),
-                       miso=None)
         self.buffer = bytearray(240 * 240 * 2)
         self.view = memoryview(self.buffer)
         super().__init__(self.buffer, 240, 240, framebuf.RGB565)
         self.glyph = framebuf.FrameBuffer(bytearray(8), 8, 8, framebuf.MONO_HLSB)
+        self.reset_display()
+
+    def configure_bus(self, baudrate):
+        # SPI1's default MISO is GP8, used here as LCD DC. Keep it disconnected.
+        self.spi = SPI(1, baudrate=baudrate, polarity=0, phase=0,
+                       sck=Pin(pins.LCD_SCK), mosi=Pin(pins.LCD_MOSI), miso=None)
+
+    def reset_display(self, baudrate=30_000_000):
+        # Reuse the framebuffer; a diagnostic reset must not allocate another.
+        self.bl(0)
+        self.configure_bus(baudrate)
         self.rst(0)
         time.sleep_ms(20)
         self.rst(1)
